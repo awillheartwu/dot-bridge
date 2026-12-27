@@ -9,6 +9,7 @@ import socket
 import sqlite3
 import ssl
 import threading
+import time
 from urllib.parse import urlsplit
 
 from . import signing
@@ -20,6 +21,13 @@ _slots = threading.BoundedSemaphore(8)
 
 class VerificationError(Exception):
     pass
+
+
+def _remaining(deadline):
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise TimeoutError("Callback timed out")
+    return left
 
 
 def callback(url, config):
@@ -39,7 +47,7 @@ def callback(url, config):
     return host, (parts.path or "/") + ("?" + parts.query if parts.query else "")
 
 
-def connect(host, config):
+def connect(host, config, deadline, active_sockets=None):
     # Connect the validated sockaddr directly. Keep the original TLS SNI and Host.
     addresses = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
     for *_, addr in addresses:
@@ -55,29 +63,44 @@ def connect(host, config):
             raise ValueError
     context = ssl.create_default_context()
     for family, kind, proto, _, addr in addresses:
-        with socket.socket(family, kind, proto) as sock:
-            sock.settimeout(TIMEOUT)
+        remaining = _remaining(deadline)
+        sock = socket.socket(family, kind, proto)
+        if active_sockets is not None:
+            active_sockets.append(sock)
+        sock.settimeout(remaining)
+        try:
+            sock.connect(addr)
+            sock.settimeout(_remaining(deadline))
+            wrapped = context.wrap_socket(sock, server_hostname=host)
+            if active_sockets is not None:
+                active_sockets.append(wrapped)
+            return wrapped
+        except OSError:
             try:
-                sock.connect(addr)
+                sock.close()
             except OSError:
-                continue
-            return context.wrap_socket(sock, server_hostname=host)
+                pass
+            continue
     raise OSError("Callback unavailable")
 
 
-def post(config, sub, message_id, payload, verify=False):
+def post(config, sub, message_id, payload, verify=False, deadline=None, active_sockets=None):
+    deadline = time.monotonic() + TIMEOUT if deadline is None else deadline
     host, target = callback(sub["url"], config)
     body = json.dumps(
         payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
     ).encode()
-    conn = http.client.HTTPSConnection(host, timeout=TIMEOUT)
+    conn = http.client.HTTPSConnection(host, timeout=_remaining(deadline))
     try:
-        conn.sock = connect(host, config)
+        conn.sock = connect(host, config, deadline, active_sockets)
+        conn.sock.settimeout(_remaining(deadline))
         conn.request(
             "POST", target, body, signing.headers(sub, message_id, body, utc())
         )
+        conn.sock.settimeout(_remaining(deadline))
         with conn.getresponse() as response:
             if verify and 200 <= response.status < 300:
+                conn.sock.settimeout(_remaining(deadline))
                 data = json.loads(response.read(8193))
                 answer = data.get("challenge") if isinstance(data, dict) else None
                 if not isinstance(answer, str) or not hmac.compare_digest(
@@ -89,33 +112,61 @@ def post(config, sub, message_id, payload, verify=False):
         conn.close()
 
 
-def verify(config, sub):
-    # Bound total wall time including DNS and slow responses, not just each recv.
-    if not _slots.acquire(False):
-        raise VerificationError
-    result = queue.Queue()
-    nonce = secrets.token_hex(32)
+def _post_bounded(config, sub, message_id, payload, verify=False, on_done=None):
+    deadline = time.monotonic() + TIMEOUT
+    active_sockets = []
+    result = queue.Queue(maxsize=1)
 
-    def check():
+    def run():
         try:
             code = post(
                 config,
                 sub,
-                "verify_" + nonce,
-                {"type": "verification", "challenge": nonce},
-                True,
+                message_id,
+                payload,
+                verify=verify,
+                deadline=deadline,
+                active_sockets=active_sockets,
             )
-            result.put(200 <= code < 300)
-        except (OSError, http.client.HTTPException, ValueError, RecursionError):
-            result.put(False)
+            result.put(("ok", code))
+        except Exception as exc:
+            result.put(("err", exc))
         finally:
-            _slots.release()
+            if on_done is not None:
+                on_done()
 
-    threading.Thread(target=check, daemon=True).start()
+    threading.Thread(target=run, daemon=True).start()
     try:
-        if not result.get(timeout=TIMEOUT):
-            raise VerificationError
+        kind, value = result.get(timeout=TIMEOUT)
     except queue.Empty:
+        for sock in list(active_sockets):
+            try:
+                sock.close()
+            except OSError:
+                pass
+        raise TimeoutError("Callback timed out") from None
+    if kind == "err":
+        raise value
+    return value
+
+
+def verify(config, sub):
+    # Bound total wall time including DNS and slow responses, not just each recv.
+    if not _slots.acquire(False):
+        raise VerificationError
+    nonce = secrets.token_hex(32)
+    try:
+        code = _post_bounded(
+            config,
+            sub,
+            "verify_" + nonce,
+            {"type": "verification", "challenge": nonce},
+            verify=True,
+            on_done=_slots.release,
+        )
+        if not 200 <= code < 300:
+            raise VerificationError
+    except (OSError, http.client.HTTPException, ValueError, RecursionError):
         raise VerificationError from None
 
 
@@ -133,7 +184,7 @@ def deliver(db, event):
         },
     }
     try:
-        code = post(db.config, event, event["event_id"], payload)
+        code = _post_bounded(db.config, event, event["event_id"], payload)
     except ValueError:
         return "blocked", None, None
     except (OSError, http.client.HTTPException):

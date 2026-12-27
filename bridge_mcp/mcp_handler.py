@@ -70,8 +70,9 @@ def subscribe(db, p):
         raise ValueError
     host, _ = webhook.callback(delivery.get("url"), db.config)
     signing.decode(delivery.get("secret"))
+    sub_id = db.renewable_subscription_id(delivery["url"]) or identifier("sub_")
     sub = {
-        "id": identifier("sub_"),
+        "id": sub_id,
         "host": host,
         "url": delivery["url"],
         "secret": delivery["secret"],

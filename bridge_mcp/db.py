@@ -96,6 +96,15 @@ class Database:
             return count == excess
         return True
 
+    def renewable_subscription_id(self, url):
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT id, url, expires_at FROM subscriptions WHERE queue_id='default'"
+            ).fetchone()
+            if row and row["url"] == url and row["expires_at"] > utc():
+                return row["id"]
+            return None
+
     def subscribe(self, sub, ttl_ms):
         with self.connect(True) as db:
             old = db.execute(
@@ -104,15 +113,37 @@ class Database:
             now = utc()
             expires = utc(ttl_ms)
             previous = until = None
+            if old and old["url"] == sub["url"] and old["expires_at"] > now:
+                if old["secret"] != sub["secret"]:
+                    previous, until = old["secret"], old["expires_at"]
+                elif old["previous_secret"] and old["previous_expires_at"] > now:
+                    previous, until = (
+                        old["previous_secret"],
+                        old["previous_expires_at"],
+                    )
+                db.execute(
+                    """UPDATE subscriptions
+                    SET host=?,url=?,secret=?,previous_secret=?,previous_expires_at=?,
+                        expires_at=?,verified_at=?
+                    WHERE id=?""",
+                    (
+                        sub["host"],
+                        sub["url"],
+                        sub["secret"],
+                        previous,
+                        until,
+                        expires,
+                        now,
+                        old["id"],
+                    ),
+                )
+                return {
+                    "id": old["id"],
+                    "refreshBefore": expires,
+                    "cursor": None,
+                    "truncated": False,
+                }
             if old:
-                if old["url"] == sub["url"] and old["expires_at"] > now:
-                    if old["secret"] != sub["secret"]:
-                        previous, until = old["secret"], old["expires_at"]
-                    elif old["previous_secret"] and old["previous_expires_at"] > now:
-                        previous, until = (
-                            old["previous_secret"],
-                            old["previous_expires_at"],
-                        )
                 cancel(db, old["id"])
             db.execute(
                 """INSERT INTO subscriptions
@@ -228,6 +259,11 @@ class Database:
                 WHERE task_id=? AND status IN ('queued','dispatched')""",
                 (utc(), task_id),
             )
+            db.execute(
+                """UPDATE outbox SET status='cancelled',next_at=NULL
+                WHERE task_id=? AND status='pending'""",
+                (task_id,),
+            )
             row = db.execute(
                 "SELECT body,created_at,status FROM tasks WHERE task_id=?", (task_id,)
             ).fetchone()
@@ -265,6 +301,11 @@ class Database:
                     "UPDATE tasks SET status=?,completed_at=? WHERE task_id=?",
                     (status, None if status == "needs_input" else utc(), task_id),
                 )
+            db.execute(
+                """UPDATE outbox SET status='cancelled',next_at=NULL
+                WHERE task_id=? AND status='pending'""",
+                (task_id,),
+            )
             return {"ok": True, "task_id": task_id, "status": status}
 
     def stats(self, ready=False):
@@ -301,10 +342,16 @@ class Database:
                        WHERE previous_expires_at<=?""",
                 (now,),
             )
+            db.execute(
+                """UPDATE outbox SET status='cancelled',next_at=NULL
+                WHERE status='pending'
+                AND task_id IN (SELECT task_id FROM tasks WHERE status NOT IN ('queued','dispatched'))"""
+            )
             row = db.execute(
                 """SELECT s.*,o.event_id,o.task_id,o.attempts,t.source,t.created_at
                 FROM outbox o JOIN subscriptions s ON s.id=o.subscription_id JOIN tasks t USING(task_id)
-                WHERE o.status='pending' AND o.next_at<=? ORDER BY o.next_at LIMIT 1""",
+                WHERE o.status='pending' AND o.next_at<=? AND t.status IN ('queued','dispatched')
+                ORDER BY o.next_at LIMIT 1""",
                 (now,),
             ).fetchone()
             if not row:
@@ -317,6 +364,12 @@ class Database:
 
     def finish(self, event, status, code, delay=None):
         with self.connect(True) as db:
+            if status == "pending":
+                task_row = db.execute(
+                    "SELECT status FROM tasks WHERE task_id=?", (event["task_id"],)
+                ).fetchone()
+                if not task_row or task_row["status"] not in ("queued", "dispatched"):
+                    status, delay = "cancelled", None
             updated = db.execute(
                 """UPDATE outbox SET status=?,http_status=?,next_at=?
                 WHERE event_id=? AND status='attempting'""",
