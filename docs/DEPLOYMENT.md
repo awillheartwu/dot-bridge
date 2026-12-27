@@ -1,61 +1,107 @@
 # 部署、密钥与运维手册
 
-## 1. 部署拓扑（NAS Same-Host Direct Deploy）
+## 1. 部署拓扑（NAS / Linux 单机 Docker Compose）
 
-本项目采用单机常驻 Docker Compose 拓扑，运行在自托管 NAS 上：
+本项目采用单机常驻 Docker Compose 拓扑（支持任意 Linux 主机或 NAS）：
 
-- **`bridge-mcp`**：Python 3.12 精简容器，非 root 运行，挂载持久化命名卷 `dot-bridge-data:/data`。
+- **`bridge-mcp`**：Python 3.12 精简容器，非 root 运行，只读根文件系统（`read_only: true` + `no-new-privileges:true`），挂载持久化命名卷 `dot-bridge-data:/data`。
   - 内网端口 `8765`（`/mcp`）：仅在 Compose 私有网络内对 `tunnel-client` 可见，**不映射到宿主机**。
-  - 局域网端口 `8766`（`/api/*`, `/healthz`, `/readyz`）：映射到宿主机，供 Mac / 局域网工作站派单与查询。
-- **`tunnel-client`**：官方镜像 `ghcr.io/openai/tunnel-client`（锁定版本或明确标签），通过纯出站 HTTPS 连接 OpenAI 控制面，并将请求转发至 `http://bridge-mcp:8765/mcp`。
+  - 局域网端口 `8766`（`/api/*`, `/healthz`, `/readyz`）：通过 `${LAN_API_BIND_IP:-0.0.0.0}:${LAN_API_PORT:-8766}` 映射到宿主机，供工作站派单与查询。
+- **`tunnel-client`**：官方镜像 `ghcr.io/openai/tunnel-client:latest`（可通过 `TUNNEL_CLIENT_IMAGE` 锁定版本），通过纯出站 HTTPS 连接 OpenAI 控制面，并将请求转发至 `http://bridge-mcp:8765/mcp`。
 
 ## 2. 密钥与环境变量清单（仅列名称，绝不存值）
 
-生产部署时，在 **Forgejo 仓库 → Settings → Actions → Secrets** 配置以下 3 个仓库级 Secret（本地测试则写在仓库外、被 `.gitignore` 忽略的 `.env` 中）：
+生产部署时，在 **Forgejo 仓库 → Settings → Actions → Secrets**（或宿主机受保护的 `.env`）配置以下 3 个密钥：
 
 | 变量名 | 用途 | 如何获取 / 生成 |
 | :--- | :--- | :--- |
-| `OPENAI_TUNNEL_ID` | OpenAI Secure MCP Tunnel ID（`tunnel_...`） | OpenAI Platform → Tunnels 创建后复制 |
-| `OPENAI_TUNNEL_API_KEY` | 仅含 `Tunnels` 权限的受限 API Key（`sk-...`） | OpenAI Platform → API Keys 创建受限 Key |
-| `BRIDGE_DISPATCH_TOKEN` | 局域网派单 API 的 Bearer 鉴权密钥 | 本地运行 `openssl rand -hex 32` 生成，NAS 与 Mac CLI 共用 |
+| `OPENAI_TUNNEL_ID` | OpenAI Secure MCP Tunnel ID（`tunnel_...`） | OpenAI Platform → Tunnels 创建后复制（需使用 `Tunnels Read + Manage` 创建） |
+| `OPENAI_TUNNEL_API_KEY` | 运行时受限 API Key（`sk-...`） | OpenAI Platform → API Keys 创建，**仅授予 `Tunnels Read + Use`，不要给 `Manage`** |
+| `BRIDGE_DISPATCH_TOKEN` | 局域网派单 API 的 Bearer 鉴权密钥 | 本地运行 `openssl rand -hex 32` 生成（64 位十六进制），NAS 与工作站 CLI 共用 |
 
-其余非敏感配置见 `.env.example`（如 `LAN_API_PORT`、`ALLOWED_CALLBACK_HOSTS`、`ALLOW_PRIVATE_CALLBACK_IPS`、`LOG_LEVEL`）。
+其余非敏感配置见 `.env.example`（`LAN_API_PORT`、`LAN_API_BIND_IP`、`TASK_LEASE_SECONDS`、`ALLOWED_CALLBACK_HOSTS`、`ALLOW_PRIVATE_CALLBACK_IPS`、`LOG_LEVEL`、`HTTP_PROXY`、`HTTPS_PROXY`、`TUNNEL_CLIENT_IMAGE`）。
 
-- Compose 的 `LAN_API_BIND_IP` 默认 `0.0.0.0`，会发布到宿主机所有 IPv4 接口。建议指定可信局域网接口地址并限制防火墙来源。此项仅影响宿主机端口映射。
-- `TASK_LEASE_SECONDS` 默认 900，允许 30–86400。按任务耗时设置，超时后其他 worker 可重新领取，过期本身不会触发新事件。
-- 升级前先备份。启动时自动补齐 `tasks.lease_until` 和 `tasks.claim_token` 两个可空文本列。旧版已读但未完成的任务可立即重领，升级前应确认在途任务已处理。
+- `LAN_API_BIND_IP` 默认 `0.0.0.0`（监听宿主机全部 IPv4 接口）；生产环境建议绑定到可信局域网网卡 IP 并配合防火墙限制来源。
+- `TASK_LEASE_SECONDS` 默认 `900`（允许 `30–86400` 秒）。超时后其他 worker 可重新领取，租约到期本身不会触发新 Webhook 事件。
+- **从旧版（`6822bf2` 及之前）升级**：升级前先备份数据库；启动时自动幂等补齐 `tasks.lease_until` 和 `tasks.claim_token` 两列，旧版已读未完成任务可被重领，升级前请确认在途任务已收尾。
 
-## 3. Forgejo CI/CD
+## 3. 手动快速部署（不依赖 Forgejo CI）
 
-- **Runner 标签**：`[self-hosted, linux, docker]`
-- **触发矩阵**：
-  - `pull_request`（目标 `dev` / `main`）与 `push` 到 `dev`：仅执行代码静态检查、`docker compose config`、镜像构建测试；**禁止访问生产 Secrets 或替换线上容器**。
-  - `push` 到 `main` 与手动 `workflow_dispatch`：同机构建带 `${{ github.sha }}` 不可变标签的镜像 → 安全写入受限权限（`chmod 600`）运行时 `.env` → `docker compose up -d` → 轮询 `/healthz` 与 `/readyz` 直至就绪；失败时输出脱敏容器状态与有限日志尾部。
-- **GitHub 镜像仓**：仅作为代码备份与后续开源展示，**不配置可执行生产部署 workflow**。
+在 Linux / NAS 宿主机直接通过 Docker Compose 启动：
 
-## 4. 首次在 ChatGPT / Dot 侧完成绑定与订阅
+```bash
+git clone <repo-url> dot-bridge && cd dot-bridge
+umask 077 && cp .env.example .env
+# 编辑 .env 填入 OPENAI_TUNNEL_ID、OPENAI_TUNNEL_API_KEY、BRIDGE_DISPATCH_TOKEN（chmod 600）
+docker compose --env-file .env up -d --build
+docker compose ps
+```
 
-NAS 容器就绪（`/readyz` 返回 `200`）后：
+确认 `bridge-mcp` 状态为 `healthy` 且 `tunnel-client` 为 `running`。本地运行核心单测（Python 3.12+）：
 
-1. 打开 ChatGPT（开启 Developer mode）→ 自定义 MCP Connector → 选择 **Tunnel** → 填入你的 `OPENAI_TUNNEL_ID` 并保存。
-2. 在你的私人 **Dot** 会话中发送订阅指令（可按需微调）：
-   > 请连接我的 `dot-bridge` MCP，订阅 `task.dispatched` 事件（`queue_id` 为 `default`）。
+```bash
+python3.12 -m unittest discover -s tests -v
+```
+
+## 4. Forgejo NAS CI/CD（Same-Host Direct Deploy）
+
+工作流位于 `.forgejo/workflows/ci-deploy.yml`，使用 `[self-hosted, linux, docker]` Runner（自动跳过不受信任的 fork PR）：
+
+- **`push`（`dev`）与 `pull_request`（`dev` / `main`）**：执行脚本语法检查、`docker compose --env-file .env.example config --quiet`、构建一次性镜像、在隔离容器（`--network none`）内执行 Python 3.12 编译/导入校验与全套 `unittest` 行为单测，完成后清理临时镜像；**绝不访问生产 Secrets 或触碰线上容器**。
+- **`push`（`main`）与 `main` 分支手动 `workflow_dispatch`**：
+  1. 同机构建不可变 `dot-bridge:<commit-sha>` 镜像并在容器内跑通全部 `unittest`；
+  2. 以 `umask 077` / `chmod 600` 写入临时 `.env`（透传 3 个 Secrets 及可选仓库 `vars`：`LAN_API_PORT`、`LAN_API_BIND_IP`、`TASK_LEASE_SECONDS`、`ALLOWED_CALLBACK_HOSTS` 等），步骤结束在 `always()` 中删除 `.env`；
+  3. 拉取 `tunnel-client` 并执行 `docker compose up -d --no-build --remove-orphans`，轮询 `/healthz` + `/readyz` 与 `tunnel-client` 稳定运行；
+  4. 成功则打 `dot-bridge:latest` 标签，并仅保留 `latest`、运行中镜像及最近 **3 个** SHA 镜像标签；失败则输出脱敏诊断日志并自动回滚到上一个健康镜像。
+- **GitHub 镜像仓**：仅作为公开代码镜像，**不配置生产自动部署 workflow**。
+
+## 5. 在 ChatGPT / Dot 侧完成绑定、订阅与端到端验收
+
+参考官方文档 [OpenAI Secure MCP Tunnels](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels)，在宿主机容器就绪后执行：
+
+1. **绑定 Tunnel（ChatGPT 网页端）**：
+   - 登录 `chatgpt.com`（确认账号工作区与创建 Tunnel 的 OpenAI Platform 组织已关联），在设置中开启 **Developer Mode**；
+   - 进入 **Plugins / Apps** → 添加自定义 MCP → 连接方式选择 **Tunnel** → 选中或填入你的 `OPENAI_TUNNEL_ID`（认证选无认证，由 Tunnel 本身鉴权）并保存；
+   - 在插件详情页核对工具（`get_task`、`report_task_result`、`list_pending_tasks`）与事件（`task.dispatched`），并按需将权限设为允许自动调用工具（否则后台唤醒回传 `report_task_result` 可能卡人工审批）。
+   - **升级服务端后的必要操作**：若 `bridge-mcp` 更新了工具 Schema（例如新增 `claim_token` 或分页参数），请回到插件管理页点击一次 **“刷新工具”**，同步最新 `server/discover` 与 `tools/list` 定义。
+2. **在私人 Dot 会话中发起订阅**：
+   > 请连接我的 `dot-bridge` 插件，订阅 `task.dispatched` 事件（`queue_id` 为 `default`）。
    > 每次收到 `task.dispatched` 事件时：
-   > 1. 调用 `list_pending_tasks`，从最旧任务开始逐个调用 `get_task`，仅处理 `claimed: true` 的任务。
-   > 2. 仅在明确授权范围内处理任务。保管好领取令牌，调用 `report_task_result` 时通过 `claim_token` 字段传回，勿写入正文或产出。
-   > 3. 每批处理后从 offset 0 再查，直到没有可领取任务。断订积压在恢复订阅时最多补发一次唤醒。
-3. 验证激活：在 Mac 运行 `dot-bridge status`，确认 `active_subscriptions >= 1`。
+   > 1. 调用 `list_pending_tasks`，从最旧任务开始逐个调用 `get_task`，仅处理 `claimed: true` 的任务；
+   > 2. 仅在明确授权范围内处理任务，保管好领取令牌并在调用 `report_task_result` 时通过 `claim_token` 字段传回（不要写入正文或产出）；
+   > 3. 每批处理后从 `offset: 0` 再查，直到没有可领取任务。
+3. **从工作站执行端到端无副作用验收**：
+   工作站无需安装第三方依赖，直接用 Python 3.9+ 运行 `cli/dot_bridge.py`：
+   ```bash
+   export DOT_BRIDGE_URL="http://<HOST_LAN_IP>:8766"
+   export DOT_BRIDGE_TOKEN="<64-hex-token>"
 
-## 5. 备份与恢复（D1 数据面）
+   # 1. 确认订阅在线（active_subscriptions >= 1）
+   python3 cli/dot_bridge.py status
+
+   # 2. 发送一条无副作用测试单并等待 Dot 回传
+   python3 cli/dot_bridge.py send \
+     --title "Smoke test" \
+     --instructions "请读取本任务并通过 report_task_result 回复：ok"
+   python3 cli/dot_bridge.py wait <returned_task_id>
+   ```
+   看到 `wait` 返回 `"status": "completed"` 即确认整条双向事件唤醒与回传闭环可用。
+
+## 6. 备份与恢复（D1 数据面）
 
 - **需要保护的资产**：Docker named volume `dot-bridge-data` 中的 `/data/state.sqlite`（以及仓库外的 3 个运行密钥）。
-- **备份方式**：使用 SQLite `.backup` 在线热备或停服复制 `state.sqlite` 到 NAS 常规备份目录（建议每日备份，保留最近 7 份）。
+- **敏感性提醒**：`state.sqlite` 内包含活跃订阅的 `whsec_` Webhook 签名密钥与回调地址，**所有数据库备份必须视同密钥文件管理**（`chmod 600`、加密或仅存放在受控私密目录，严禁上传公开位置）。
+- **备份方式**：使用 SQLite `.backup` 在线热备或停服复制 `state.sqlite` 到受控备份目录（建议每日备份，保留最近 7 份）。
 - **恢复方式**：
   1. 停止 `bridge-mcp` 容器；
-  2. 将已校验可读的备份文件恢复回 `/data/state.sqlite`；
+  2. 将已校验可读的备份文件恢复回 `/data/state.sqlite`（保持 `bridge` 属主与 `0600` 权限）；
   3. 重启服务并检查 `/readyz`；若超过订阅 TTL，在 Dot 中重新触发一次订阅即可恢复事件通道。
 
-## 6. 回滚
+## 7. 回滚
 
-- 所有生产镜像均保留 `dot-bridge:<commit-sha>` 不可变标签。
-- 发布异常时，指定上一个已知健康的镜像 SHA 重新执行 `docker compose up -d` 并验证 `/readyz`。
+- CI 每次部署均构建 `dot-bridge:<commit-sha>` 不可变标签，并在 NAS 上保留 `latest`、当前运行镜像与最近 3 个历史 SHA 标签；部署探活失败时会自动回滚至上一健康镜像。
+- 如需手动回滚，指定已知健康的 SHA 标签执行：
+  ```bash
+  BRIDGE_IMAGE="dot-bridge:<healthy-sha>" docker compose --env-file .env up -d --no-build
+  ```
+  随后验证 `/healthz` 与 `/readyz` 返回 `200`。
