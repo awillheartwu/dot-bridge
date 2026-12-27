@@ -17,7 +17,7 @@ CREATE TABLE IF NOT EXISTS task_results(
 CREATE TABLE IF NOT EXISTS subscriptions(
  id TEXT PRIMARY KEY, queue_id TEXT UNIQUE NOT NULL, host TEXT NOT NULL,
  url TEXT NOT NULL, secret TEXT NOT NULL, previous_secret TEXT, previous_expires_at TEXT,
- expires_at TEXT NOT NULL, verified_at TEXT NOT NULL
+ expires_at TEXT NOT NULL, verified_at TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1
 );
 CREATE TABLE IF NOT EXISTS outbox(
  event_id TEXT PRIMARY KEY, task_id TEXT UNIQUE NOT NULL REFERENCES tasks ON DELETE CASCADE,
@@ -113,7 +113,12 @@ class Database:
             now = utc()
             expires = utc(ttl_ms)
             previous = until = None
-            if old and old["url"] == sub["url"] and old["expires_at"] > now:
+            if (
+                old
+                and old["id"] == sub["id"]
+                and old["url"] == sub["url"]
+                and old["expires_at"] > now
+            ):
                 if old["secret"] != sub["secret"]:
                     previous, until = old["secret"], old["expires_at"]
                 elif old["previous_secret"] and old["previous_expires_at"] > now:
@@ -124,7 +129,7 @@ class Database:
                 db.execute(
                     """UPDATE subscriptions
                     SET host=?,url=?,secret=?,previous_secret=?,previous_expires_at=?,
-                        expires_at=?,verified_at=?
+                        expires_at=?,verified_at=?,version=version+1
                     WHERE id=?""",
                     (
                         sub["host"],
@@ -378,7 +383,12 @@ class Database:
             if not updated:
                 return
             if code == 410:
-                cancel(db, event["id"])
+                current = db.execute(
+                    "SELECT id FROM subscriptions WHERE id=? AND version=?",
+                    (event["id"], event["version"]),
+                ).fetchone()
+                if current:
+                    cancel(db, event["id"])
             if status == "received":
                 db.execute(
                     "UPDATE tasks SET status='dispatched' WHERE task_id=? AND status='queued'",

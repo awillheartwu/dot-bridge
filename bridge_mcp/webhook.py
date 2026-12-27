@@ -92,15 +92,17 @@ def post(config, sub, message_id, payload, verify=False, deadline=None, active_s
     ).encode()
     conn = http.client.HTTPSConnection(host, timeout=_remaining(deadline))
     try:
-        conn.sock = connect(host, config, deadline, active_sockets)
-        conn.sock.settimeout(_remaining(deadline))
+        sock = connect(host, config, deadline, active_sockets)
+        conn.sock = sock
+        sock.settimeout(_remaining(deadline))
         conn.request(
             "POST", target, body, signing.headers(sub, message_id, body, utc())
         )
-        conn.sock.settimeout(_remaining(deadline))
+        sock.settimeout(_remaining(deadline))
         with conn.getresponse() as response:
             if verify and 200 <= response.status < 300:
-                conn.sock.settimeout(_remaining(deadline))
+                if sock.fileno() != -1:
+                    sock.settimeout(_remaining(deadline))
                 data = json.loads(response.read(8193))
                 answer = data.get("challenge") if isinstance(data, dict) else None
                 if not isinstance(answer, str) or not hmac.compare_digest(
@@ -140,6 +142,10 @@ def _post_bounded(config, sub, message_id, payload, verify=False, on_done=None):
         kind, value = result.get(timeout=TIMEOUT)
     except queue.Empty:
         for sock in list(active_sockets):
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
             try:
                 sock.close()
             except OSError:
