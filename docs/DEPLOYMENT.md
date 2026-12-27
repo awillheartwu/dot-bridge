@@ -105,3 +105,26 @@ python3.12 -m unittest discover -s tests -v
   BRIDGE_IMAGE="dot-bridge:<healthy-sha>" docker compose --env-file .env up -d --no-build
   ```
   随后验证 `/healthz` 与 `/readyz` 返回 `200`。
+
+## 8. 完整卸载与线路清理（Teardown）
+
+如需彻底下线整条 Dot 联动链路，建议按以下顺序从外到内逐层清理，避免残留公网入口、订阅回调或本机凭据：
+
+1. **云端 ChatGPT / Dot 侧**：
+   - 在 ChatGPT 网页端设置 → Connectors / Apps 中删除或解绑 `dot-bridge` MCP Connector，停止继续向 `/mcp` 发起订阅与续约；
+   - 如不再使用，可同步吊销 OpenAI Platform 中为该桥接单独创建的 Webhook / Tunnel 凭据。
+2. **公网隧道 / 反向代理侧**：
+   - 在 Cloudflare Tunnel（或反向代理）配置中删除指向 `bridge-mcp` `/mcp` 端口的公网路由与 DNS 记录，确保公网不再可达。
+3. **NAS / Linux 宿主机侧**：
+   - 停止并移除容器与数据卷（`-v` 会同步删除内含 `whsec_` 的 `dot-bridge-data` SQLite 卷）：
+     ```bash
+     docker compose --env-file .env down -v --remove-orphans
+     ```
+   - 删除宿主机运行目录中的 `.env`（含 `BRIDGE_DISPATCH_TOKEN` 等密钥）与历史备份，并按需清理 `dot-bridge:*` 本地 Docker 镜像；
+   - 如配置过 Forgejo / GitHub Actions 部署工作流，停用或清理对应仓库 Secrets。
+4. **本机工作站（CLI）侧**：
+   - 删除本机入口脚本与配置文件（如 `~/.local/bin/dot-bridge` 与 `~/.config/dot-bridge/`）；本机无常驻后台守护进程。
+5. **前端 / 总览面板侧（如有接入）**：
+   - 在面板挂件中点击「断开」清空浏览器 `localStorage` 中的地址与 Bearer Token；如需彻底移除代码，按前端仓库说明删除挂件组件即可。
+6. **仓库与文档侧**：
+   - 按需归档或删除代码仓库，并清理外部协作规范 / Skill 中引用 `dot-bridge` 的派单章节。
