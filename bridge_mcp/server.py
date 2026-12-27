@@ -37,9 +37,12 @@ class Handler(BaseHTTPRequestHandler):
         self.respond(code, {"error": "HTTP error"})
 
     def _is_lan_api(self):
-        return not self.server.mcp and urlsplit(getattr(self, "path", "")).path.startswith(
-            "/api/"
-        )
+        try:
+            return not self.server.mcp and urlsplit(
+                getattr(self, "path", "")
+            ).path.startswith("/api/")
+        except ValueError:
+            return False
 
     def _cors_origin(self):
         if not self._is_lan_api():
@@ -63,7 +66,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code)
         if code != 204:
             self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
+            self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         origin = self._cors_origin()
         if origin is not None:
@@ -119,7 +122,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/readyz":
                 ok = self.server.worker.is_alive() and bool(db.config.hosts)
                 return (200 if ok else 503), dict(ok=ok, **db.stats(ready=True))
-        if not self._is_lan_api():
+        if not urlsplit(self.path).path.startswith("/api/"):
             return 404, {}
         if self.command == "OPTIONS":
             if self._cors_origin() is None:

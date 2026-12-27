@@ -261,10 +261,13 @@ class TestMcpDiscoveryAndSubscription(BridgeCase):
             ).fetchone()
         self.assertIsNotNone(row)
         self.assertEqual(row["version"], 2)
-        self.assertEqual(db.detail(task_id)["delivery"]["http_status"], 410)
+        self.assertIsNone(db.detail(task_id)["delivery"]["http_status"])
 
-        new_task(db, "current-410")
         current_event = db.claim()
+        self.assertEqual(current_event["task_id"], task_id)
+        self.assertNotEqual(current_event["event_id"], stale_event["event_id"])
+        self.assertEqual(current_event["attempts"], 0)
+        self.assertIsNone(db.claim())
         self.assertEqual(current_event["version"], 2)
         db.finish(current_event, "rejected", 410)
         with db.connect() as conn:
@@ -943,6 +946,7 @@ class TestLanCors(BridgeCase):
                     db, "OPTIONS", "/api/tasks?limit=10", [("Origin", origin)]
                 )
                 self.assertEqual(code, 204)
+                self.assertNotIn("Content-Length", hdrs)
                 self.assertEqual(raw, b"")
                 self.assertEqual(hdrs.get("Access-Control-Allow-Origin"), origin)
                 self.assertEqual(hdrs.get("Vary"), "Origin")
@@ -1049,6 +1053,26 @@ class TestLanCors(BridgeCase):
         with patch.dict("os.environ", env, clear=True):
             loaded = Config.load()
         self.assertEqual(loaded.cors_origins, frozenset({"https://dashboard.example:8443"}))
+
+    def test_default_ports_in_config_match_browser_origins(self):
+        env = {
+            "BRIDGE_DISPATCH_TOKEN": TOKEN,
+            "BRIDGE_CORS_ORIGINS": "https://dashboard.example:443,http://dashboard.example:80",
+        }
+        with patch.dict("os.environ", env, clear=True):
+            config = Config.load()
+        for origin in ("https://dashboard.example", "http://dashboard.example"):
+            self.assertTrue(config.allows_cors_origin(origin))
+            self.assertFalse(config.allows_cors_origin(origin + ":8443"))
+
+    def test_malformed_target_returns_bad_request_without_cors(self):
+        code, headers, raw = self._dispatch_http(
+            self.make_db(), "GET", "http://[invalid/api/tasks", [("Origin", "t3code://app")]
+        )
+        self.assertEqual(code, 400)
+        self.assertEqual(json.loads(raw), {"error": "invalid request"})
+        self.assertFalse(any(key.startswith("Access-Control-") for key in headers))
+        self.assertNotIn("Vary", headers)
 
     def test_mcp_port_never_emits_cors_headers(self):
         db = self.make_db()

@@ -55,6 +55,25 @@ def cancel(db, sub_id):
     db.execute("DELETE FROM subscriptions WHERE id=?", (sub_id,))
 
 
+def enqueue_backlog_wake(db, sub_id, now):
+    # One notification wakes a consumer to drain the entire backlog.
+    db.execute(
+        """INSERT INTO outbox(event_id,task_id,subscription_id,status,next_at)
+        SELECT ?,t.task_id,?,'pending',? FROM tasks t LEFT JOIN outbox o USING(task_id)
+        WHERE t.status='queued' AND t.read_at IS NULL
+          AND (o.task_id IS NULL
+               OR o.status IN ('cancelled','exhausted')
+               OR (o.status='rejected' AND o.http_status=410))
+          AND NOT EXISTS (SELECT 1 FROM outbox WHERE subscription_id=?
+                          AND status IN ('pending','attempting'))
+        ORDER BY t.rowid LIMIT 1
+        ON CONFLICT(task_id) DO UPDATE SET event_id=excluded.event_id,
+        subscription_id=excluded.subscription_id,status='pending',attempts=0,
+        next_at=excluded.next_at,http_status=NULL""",
+        (identifier("evt_"), sub_id, now, sub_id),
+    )
+
+
 class Database:
     def __init__(self, config):
         self.config = config
@@ -166,22 +185,7 @@ class Database:
                         now,
                     ),
                 )
-            # One notification wakes a consumer to drain the entire backlog.
-            db.execute(
-                """INSERT INTO outbox(event_id,task_id,subscription_id,status,next_at)
-                SELECT ?,t.task_id,?,'pending',? FROM tasks t LEFT JOIN outbox o USING(task_id)
-                WHERE t.status='queued' AND t.read_at IS NULL
-                  AND (o.task_id IS NULL
-                       OR o.status IN ('cancelled','exhausted')
-                       OR (o.status='rejected' AND o.http_status=410))
-                  AND NOT EXISTS (SELECT 1 FROM outbox WHERE subscription_id=?
-                                  AND status IN ('pending','attempting'))
-                ORDER BY t.rowid LIMIT 1
-                ON CONFLICT(task_id) DO UPDATE SET event_id=excluded.event_id,
-                subscription_id=excluded.subscription_id,status='pending',attempts=0,
-                next_at=excluded.next_at,http_status=NULL""",
-                (identifier("evt_"), sub["id"], now, sub["id"]),
-            )
+            enqueue_backlog_wake(db, sub["id"], now)
             return {
                 "id": sub["id"],
                 "refreshBefore": expires,
@@ -461,11 +465,15 @@ class Database:
                 return
             if code == 410:
                 current = db.execute(
-                    "SELECT id FROM subscriptions WHERE id=? AND version=?",
-                    (event["id"], event["version"]),
+                    "SELECT version, expires_at FROM subscriptions WHERE id=?",
+                    (event["id"],),
                 ).fetchone()
-                if current:
+                if current and current["version"] == event["version"]:
                     cancel(db, event["id"])
+                elif current:
+                    now = utc()
+                    if current["expires_at"] > now:
+                        enqueue_backlog_wake(db, event["id"], now)
             if status == "received":
                 db.execute(
                     "UPDATE tasks SET status='dispatched' WHERE task_id=? AND status='queued'",

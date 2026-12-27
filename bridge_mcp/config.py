@@ -58,6 +58,8 @@ def validate_origin(value):
     if port is not None:
         if not 1 <= port <= 65535 or parts.netloc.lower() != f"{host}:{port}":
             raise ValueError("BRIDGE_CORS_ORIGINS")
+        if (scheme, port) in (("http", 80), ("https", 443)):
+            return f"{scheme}://{host}"
         return f"{scheme}://{host}:{port}"
     if parts.netloc.lower() != host:
         raise ValueError("BRIDGE_CORS_ORIGINS")
