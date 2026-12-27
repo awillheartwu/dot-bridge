@@ -3,6 +3,7 @@ import http.client
 import ipaddress
 import json
 import logging
+import math
 import queue
 import secrets
 import socket
@@ -10,12 +11,15 @@ import sqlite3
 import ssl
 import threading
 import time
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from urllib.parse import urlsplit
 
 from . import signing
 from .db import utc
 
 TIMEOUT = 12
+RETRY_DELAYS = (5, 15, 45, 120)
 _slots = threading.BoundedSemaphore(8)
 
 
@@ -84,7 +88,27 @@ def connect(host, config, deadline, active_sockets=None):
     raise OSError("Callback unavailable")
 
 
-def post(config, sub, message_id, payload, verify=False, deadline=None, active_sockets=None):
+def retry_after_seconds(value):
+    if not value:
+        return None
+    value = value.strip()
+    if value.isascii() and value.isdecimal():
+        digits = value.lstrip("0") or "0"
+        seconds = 300 if len(digits) > 3 else int(digits)
+    else:
+        try:
+            date = parsedate_to_datetime(value)
+            if date.tzinfo is None:
+                date = date.replace(tzinfo=UTC)
+            seconds = math.ceil((date - datetime.now(UTC)).total_seconds())
+        except (ValueError, TypeError, OverflowError):
+            return None
+    return max(1, min(300, seconds))
+
+
+def post(
+    config, sub, message_id, payload, verify=False, deadline=None, active_sockets=None
+):
     deadline = time.monotonic() + TIMEOUT if deadline is None else deadline
     host, target = callback(sub["url"], config)
     body = json.dumps(
@@ -109,7 +133,9 @@ def post(config, sub, message_id, payload, verify=False, deadline=None, active_s
                     answer.encode(), payload["challenge"].encode()
                 ):
                     raise ValueError
-            return response.status
+            return response.status, retry_after_seconds(
+                response.getheader("Retry-After")
+            )
     finally:
         conn.close()
 
@@ -121,7 +147,7 @@ def _post_bounded(config, sub, message_id, payload, verify=False, on_done=None):
 
     def run():
         try:
-            code = post(
+            outcome = post(
                 config,
                 sub,
                 message_id,
@@ -130,7 +156,7 @@ def _post_bounded(config, sub, message_id, payload, verify=False, on_done=None):
                 deadline=deadline,
                 active_sockets=active_sockets,
             )
-            result.put(("ok", code))
+            result.put(("ok", outcome))
         except Exception as exc:
             result.put(("err", exc))
         finally:
@@ -162,7 +188,7 @@ def verify(config, sub):
         raise VerificationError
     nonce = secrets.token_hex(32)
     try:
-        code = _post_bounded(
+        code, _ = _post_bounded(
             config,
             sub,
             "verify_" + nonce,
@@ -190,15 +216,16 @@ def deliver(db, event):
         },
     }
     try:
-        code = _post_bounded(db.config, event, event["event_id"], payload)
+        code, retry_after = _post_bounded(db.config, event, event["event_id"], payload)
     except ValueError:
         return "blocked", None, None
     except (OSError, http.client.HTTPException):
-        code = None
+        code = retry_after = None
     if code is None or code in (408, 429) or 500 <= code < 600:
         retries = event["attempts"]
-        if retries < 3:
-            return "pending", code, 2 ** (retries + 1)
+        if retries < len(RETRY_DELAYS):
+            delay = max(RETRY_DELAYS[retries], retry_after or 0)
+            return "pending", code, min(delay, 300)
         status = "exhausted"
     elif 200 <= code < 300:
         status = "received"

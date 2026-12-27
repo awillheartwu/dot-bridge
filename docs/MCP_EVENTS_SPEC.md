@@ -102,6 +102,8 @@
    }
    ```
 
+订阅建立或续订时，若该订阅没有 `pending` 或 `attempting` 事件，从未读取的 `queued` 任务中选取最早一条无投递记录或记录为 `cancelled` / `exhausted` 的任务。最多补发一条唤醒，使用新事件 ID，重置尝试次数，立即排队。Dot 醒来后批量处理其余积压。
+
 ### 2.3 `events/unsubscribe`
 
 删除对应订阅，并将该订阅在 `outbox` 中所有 `pending` / `attempting` 记录标记为 `cancelled`，返回 `{}`。
@@ -133,7 +135,7 @@
   "cursor": null,
   "data": {
     "queue_id": "default",
-    "task_id": "task_<32hex>",
+    "task_id": "task-<32hex>",
     "kind": "task_dispatch",
     "source": "t3"
   }
@@ -143,14 +145,15 @@
 投递状态机：
 - `2xx` → `received`
 - `410` → `rejected` 并自动删除失效订阅
-- `408 / 429 / 5xx / 网络异常` → 指数退避重试（最多 3 次：2s / 4s / 8s），超限标 `exhausted`
+- `408 / 429 / 5xx / 网络异常` → 依次等待 5、15、45、120 秒，含首次共尝试 5 次，超限标 `exhausted`。有效的 `Retry-After`（非负整数秒或 HTTP 日期）限制在 1–300 秒，取其与本轮基础等待时间的较大值。无效值忽略。
 - 其他 `4xx` / 禁止重定向 `3xx` → `rejected` / `blocked`
 
 ## 3. MCP Tools 契约（供 Dot 调用）
 
 1. **`get_task`**（`readOnlyHint: true, openWorldHint: false`）
    - 入参：`{ "task_id": "task-<32hex>" }`
-   - 行为：读取该任务详情（`task_id`, `source`, `title`, `instructions`, `context`, `reply_hint`, `created_at`, `status`），并将任务状态从 `dispatched` / `queued` 推进到 `acknowledged`（记录 `read_at`）。
+   - 返回任务正文、元数据及 `claimed`、`already_claimed`、`lease_until`。对 `queued`、`dispatched` 或无有效租约的 `acknowledged` 原子领取，设置 `acknowledged`，保留首次 `read_at`，取消待发送事件。仅领取成功时返回 `claimed: true`、`already_claimed: false` 与新 `claim_token`。
+   - 租约有效时重读返回 `claimed: false`、`already_claimed: true`，不续租。终态及 `needs_input` 只读，两标记均为 false。仅在领取成功后执行任务。
    - 安全提示：返回字段中显式标注任务文本属于用户本地工作站提交的数据，不隐含跳过用户的显式边界策略。
 
 2. **`report_task_result`**（`readOnlyHint: false, idempotentHint: true, openWorldHint: false`）
@@ -158,6 +161,7 @@
      ```json
      {
        "task_id": "task-<32hex>",
+       "claim_token": "clm_<32hex>",
        "status": "completed | failed | needs_input",
        "summary": "简明结论（<= 4000 bytes）",
        "details": "完整输出、补丁或步骤（<= 131072 bytes）",
@@ -166,11 +170,13 @@
        ]
      }
      ```
+   - `claim_token` 可选，兼容旧客户端。有效租约期间若提供则恒定时间校验，不符拒绝。回传成功清除租约和令牌，令牌不保存到结果。终态仅接受相同结果的幂等重放。
    - 行为：校验 `task_id` 存在，写入 `task_results` 表并更新任务状态与 `completed_at`，返回 `{ "ok": true, "task_id": "...", "status": "..." }`。
 
 3. **`list_pending_tasks`**（`readOnlyHint: true, openWorldHint: false`）
-   - 入参：`{ "limit": 10 }`（可选，1–50，默认 10）
-   - 行为：返回最近尚未 `completed` 的任务元数据（不含大段 `details`），方便 Dot 在断线重连后补查遗漏任务。
+   - 可选参数示例（均为默认值）`{"limit":10,"offset":0,"include_needs_input":false,"include_leased":false}`。limit 为 1–50，offset 为非负整数，两开关仅接受布尔值。
+   - 返回 `{"tasks":[...],"has_more":false,"needs_input_count":0}`。任务元数据含 `lease_until`，不含令牌。计数覆盖整个队列。
+   - 按 `t.rowid ASC` 最旧优先，默认仅列可领取任务。开关分别纳入等待输入和有效租约的任务。始终排除 `completed` 与 `failed`。批量领取后从 offset 0 继续查询，避免队列缩短导致跳项。
 
 ## 4. 局域网管理与派单 API（供 Mac CLI / 本地 Agent 调用）
 
@@ -182,6 +188,6 @@
   - `POST /api/tasks`：创建并派发任务。
     - 请求体：`{ "source": "t3", "title": "...", "instructions": "...", "context": {...}, "reply_hint": "...", "idempotency_key": "..." }`
     - 行为：幂等校验 → 落库 → 若存在活跃订阅则写入 `outbox` 立即异步投递 → 返回 `task_id`、`status`、`delivery_scheduled`（`true`/`false`）。
-  - `GET /api/tasks`：分页列出最近任务元信息（支持 `?status=&limit=`，默认不回显大段正文）。
+  - `GET /api/tasks`：按 `t.rowid DESC` 最新优先分页列出任务元信息（支持 `?status=&limit=&offset=`，默认不回显大段正文）。
   - `GET /api/tasks/<task_id>`：查询单个任务的完整状态、投递记录以及 Dot 回传的 `result`。
   - `GET /api/status`：返回服务版本、活跃订阅数（不含 URL/密钥）、各状态任务统计、outbox 统计。

@@ -59,7 +59,7 @@ dot-bridge/
    - `GET /healthz`：进程存活即返回 `200`（不泄露内部状态）。
    - `GET /readyz`：检查 SQLite 可读写、后台 outbox worker 存活、允许回调域已配置；同时返回脱敏摘要（`active_subscriptions_count`、`outbox_counts`，绝不返回 URL/密钥/正文）。
 3. **双向任务状态机**：
-   - `queued`（已入库）→ `dispatched`（Webhook 收到 2xx，或 `no_subscription` / `delivery_failed`）→ `acknowledged`（Dot 调用 `get_task` 读取过）→ `completed` / `failed`（Dot 调用 `report_task_result` 写入结构化结果）。
+   - `queued`（已入库）→ `dispatched`（Webhook 收到 2xx）→ `acknowledged`（Dot 领取，租约超时可重领）→ `completed` / `failed`（Dot 调用 `report_task_result` 写入结构化结果）。
 4. **安全底线**：
    - `/mcp` 端点：仅面向 Docker 内网的 `tunnel-client` 暴露（容器不向宿主机暴露 `/mcp` 端口，或由内部路由隔离；宿主机仅暴露局域网派单端口或单独区分端口！**推荐双监听端口**：`MCP_PORT=8765` 仅限 Docker 内网供 `tunnel-client` 访问，`LAN_API_PORT=8766` 映射给局域网并强制要求 `Authorization: Bearer <BRIDGE_DISPATCH_TOKEN>`）。
    - 回调白名单：仅允许 `ALLOWED_CALLBACK_HOSTS`（默认 `connectors.api.openai.com`）上的 `https://` URL，禁止重定向（3xx 视作失败）、禁止 URL 嵌凭据、禁止非 443 端口。
@@ -73,5 +73,5 @@ dot-bridge/
 ## 5. 风险与回滚
 
 - **风险 1（Dot 订阅 TTL 过期）**：`events/subscribe` 返回 `refreshBefore`（如 24h），Dot 会按协议续订；若过期导致派单无活跃订阅，LAN API 明确返回 `delivery_status: "no_subscription"`，不静默吞掉任务。
-- **风险 2（重复触发死循环）**：事件仅在任务首次创建时入 outbox，outbox 重试最多 3 次（指数退避 2s/4s/8s），HTTP `410 Gone` 自动清理失效订阅。
+- **风险 2（重复触发死循环）**：首次派单入队，订阅恢复时最多补发一条唤醒，outbox 最多重试 4 次（5/15/45/120 秒，遵循 Retry-After），HTTP `410 Gone` 自动清理失效订阅。
 - **回滚**：NAS 镜像始终带 `${{ github.sha }}` 不可变标签，出问题切回上一个 SHA 镜像重启即可；SQLite 变更遵循向后兼容，部署前可备份 `/data/state.sqlite`。

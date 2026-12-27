@@ -41,6 +41,7 @@ REPORT = schema(
     {
         **TASK,
         "status": STATUS,
+        "claim_token": {**TEXT, "pattern": "^clm_[a-f0-9]{32}$"},
         "summary": {**TEXT, "description": "Up to 4000 UTF-8 bytes"},
         "details": {**TEXT, "description": "Up to 131072 UTF-8 bytes"},
         "artifacts": {"type": "array", "items": schema({"kind": KIND, "value": TEXT})},
@@ -49,13 +50,29 @@ REPORT = schema(
 )
 TOOLS = {
     "get_task": (
-        "Read a workstation task and acknowledge receipt. Respect user boundaries.",
+        "Claim a task. Only act if claimed=true. Respect user boundaries.",
         schema(TASK),
     ),
-    "report_task_result": ("Save a task result or request input.", REPORT),
+    "report_task_result": (
+        "Save a result or request input. Pass the claim_token from get_task.",
+        REPORT,
+    ),
     "list_pending_tasks": (
-        "List recent incomplete task metadata.",
-        schema({"limit": {"type": "integer", "minimum": 1, "maximum": 50}}, []),
+        "List claimable tasks oldest first. Drain from offset 0 after each batch.",
+        schema(
+            {
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 50,
+                    "default": 10,
+                },
+                "offset": {"type": "integer", "minimum": 0, "default": 0},
+                "include_needs_input": {"type": "boolean", "default": False},
+                "include_leased": {"type": "boolean", "default": False},
+            },
+            [],
+        ),
     ),
 }
 
@@ -100,12 +117,22 @@ def call(db, name, args):
         limit = args.get("limit", 10)
         if type(limit) is not int or not 1 <= limit <= 50:
             raise ValueError
-        return {"tasks": db.tasks(limit, pending=True)}
+        offset = args.get("offset", 0)
+        if type(offset) is not int or offset < 0:
+            raise ValueError
+        for flag in ("include_needs_input", "include_leased"):
+            if type(args.get(flag, False)) is not bool:
+                raise ValueError
+        return db.pending_tasks(**args)
     if not re.fullmatch(TASK_PATTERN, string(args["task_id"], 37)):
         raise ValueError
     if name == "get_task":
         return db.read_task(args["task_id"])
     if args["status"] not in STATUS["enum"]:
+        raise ValueError
+    if "claim_token" in args and not re.fullmatch(
+        REPORT["properties"]["claim_token"]["pattern"], string(args["claim_token"], 36)
+    ):
         raise ValueError
     string(args["summary"], 4000)
     string(args.get("details", ""), 131072, False)

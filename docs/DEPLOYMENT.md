@@ -21,7 +21,11 @@
 
 其余非敏感配置见 `.env.example`（如 `LAN_API_PORT`、`ALLOWED_CALLBACK_HOSTS`、`ALLOW_PRIVATE_CALLBACK_IPS`、`LOG_LEVEL`）。
 
-## 3. Forgejo CI/CD 规划（Phase 3 落地）
+- Compose 的 `LAN_API_BIND_IP` 默认 `0.0.0.0`，会发布到宿主机所有 IPv4 接口。建议指定可信局域网接口地址并限制防火墙来源。此项仅影响宿主机端口映射。
+- `TASK_LEASE_SECONDS` 默认 900，允许 30–86400。按任务耗时设置，超时后其他 worker 可重新领取，过期本身不会触发新事件。
+- 升级前先备份。启动时自动补齐 `tasks.lease_until` 和 `tasks.claim_token` 两个可空文本列。旧版已读但未完成的任务可立即重领，升级前应确认在途任务已处理。
+
+## 3. Forgejo CI/CD
 
 - **Runner 标签**：`[self-hosted, linux, docker]`
 - **触发矩阵**：
@@ -37,9 +41,9 @@ NAS 容器就绪（`/readyz` 返回 `200`）后：
 2. 在你的私人 **Dot** 会话中发送订阅指令（可按需微调）：
    > 请连接我的 `dot-bridge` MCP，订阅 `task.dispatched` 事件（`queue_id` 为 `default`）。
    > 每次收到 `task.dispatched` 事件时：
-   > 1. 调用 `get_task` 读取对应 `task_id` 的任务要求与上下文；
-   > 2. 按任务要求调用子代理完成分析或实现（仅在明确授权的范围内执行，不得外泄凭据）；
-   > 3. 完成后调用 `report_task_result` 将 `summary`、`details` 和相关产出回传。
+   > 1. 调用 `list_pending_tasks`，从最旧任务开始逐个调用 `get_task`，仅处理 `claimed: true` 的任务。
+   > 2. 仅在明确授权范围内处理任务。保管好领取令牌，调用 `report_task_result` 时通过 `claim_token` 字段传回，勿写入正文或产出。
+   > 3. 每批处理后从 offset 0 再查，直到没有可领取任务。断订积压在恢复订阅时最多补发一次唤醒。
 3. 验证激活：在 Mac 运行 `dot-bridge status`，确认 `active_subscriptions >= 1`。
 
 ## 5. 备份与恢复（D1 数据面）

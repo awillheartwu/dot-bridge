@@ -5,9 +5,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 
-def number(name, default, maximum=2**31 - 1):
+def number(name, default, maximum=2**31 - 1, minimum=1):
     value = int(os.getenv(name, str(default)))
-    if not 1 <= value <= maximum:
+    if not minimum <= value <= maximum:
         raise ValueError(name)
     return value
 
@@ -24,6 +24,7 @@ class Config:
     max_tasks: int
     max_instructions: int
     log_level: str
+    task_lease_seconds: int = 900
 
     @classmethod
     def load(cls):
@@ -63,4 +64,5 @@ class Config:
             number("MAX_TASKS_STORED", 2000),
             number("MAX_INSTRUCTIONS_BYTES", 65536),
             level,
+            number("TASK_LEASE_SECONDS", 900, maximum=86400, minimum=30),
         )
