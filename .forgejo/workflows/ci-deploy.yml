@@ -50,10 +50,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          docker run --rm --network none "$CI_IMAGE" \
-            python -m compileall -q /app/bridge_mcp
+          docker run --rm --network none "$CI_IMAGE" python -c "
+          import pathlib
+          for p in sorted(pathlib.Path('/app/bridge_mcp').rglob('*.py')):
+              compile(p.read_text(encoding='utf-8'), str(p), 'exec')
+          import bridge_mcp.server, bridge_mcp.config, bridge_mcp.db, bridge_mcp.signing, bridge_mcp.webhook, bridge_mcp.mcp_handler, bridge_mcp.lan_api
+          print('bridge_mcp OK')
+          "
           docker run --rm -i --network none "$CI_IMAGE" \
-            python -c "import sys; compile(sys.stdin.read(), 'cli/dot_bridge.py', 'exec')" \
+            python -c "import sys; compile(sys.stdin.read(), 'cli/dot_bridge.py', 'exec'); print('cli OK')" \
             < cli/dot_bridge.py
 
       - name: Remove disposable validation image
@@ -94,10 +99,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          docker run --rm --network none "$BRIDGE_IMAGE" \
-            python -m compileall -q /app/bridge_mcp
+          docker run --rm --network none "$BRIDGE_IMAGE" python -c "
+          import pathlib
+          for p in sorted(pathlib.Path('/app/bridge_mcp').rglob('*.py')):
+              compile(p.read_text(encoding='utf-8'), str(p), 'exec')
+          import bridge_mcp.server, bridge_mcp.config, bridge_mcp.db, bridge_mcp.signing, bridge_mcp.webhook, bridge_mcp.mcp_handler, bridge_mcp.lan_api
+          print('bridge_mcp OK')
+          "
           docker run --rm -i --network none "$BRIDGE_IMAGE" \
-            python -c "import sys; compile(sys.stdin.read(), 'cli/dot_bridge.py', 'exec')" \
+            python -c "import sys; compile(sys.stdin.read(), 'cli/dot_bridge.py', 'exec'); print('cli OK')" \
             < cli/dot_bridge.py
 
       - name: Materialize protected runtime .env
