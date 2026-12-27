@@ -171,7 +171,9 @@ class Database:
                 """INSERT INTO outbox(event_id,task_id,subscription_id,status,next_at)
                 SELECT ?,t.task_id,?,'pending',? FROM tasks t LEFT JOIN outbox o USING(task_id)
                 WHERE t.status='queued' AND t.read_at IS NULL
-                  AND (o.task_id IS NULL OR o.status IN ('cancelled','exhausted'))
+                  AND (o.task_id IS NULL
+                       OR o.status IN ('cancelled','exhausted')
+                       OR (o.status='rejected' AND o.http_status=410))
                   AND NOT EXISTS (SELECT 1 FROM outbox WHERE subscription_id=?
                                   AND status IN ('pending','attempting'))
                 ORDER BY t.rowid LIMIT 1
@@ -354,27 +356,32 @@ class Database:
             ).fetchone()
             if not row:
                 raise KeyError
-            if (
-                token is not None
-                and row["lease_until"]
-                and row["lease_until"] > utc()
-                and not hmac.compare_digest(
-                    token.encode(), (row["claim_token"] or "").encode()
-                )
-            ):
-                raise ValueError("Invalid claim token")
             old = db.execute(
                 "SELECT result FROM task_results WHERE task_id=?", (task_id,)
             ).fetchone()
+            is_terminal = row["status"] in ("completed", "failed")
+            if old and old[0] == data and is_terminal:
+                return {"ok": True, "task_id": task_id, "status": status}
+            if is_terminal:
+                raise ValueError("Result already finalized")
+            if token is not None and (
+                not row["claim_token"]
+                or not hmac.compare_digest(token.encode(), row["claim_token"].encode())
+            ):
+                raise ValueError("Invalid claim token")
             if not old or old[0] != data:
-                if row["status"] in ("completed", "failed"):
-                    raise ValueError("Result already finalized")
                 db.execute(
                     "INSERT OR REPLACE INTO task_results VALUES (?,?)", (task_id, data)
                 )
+                next_token = row["claim_token"] if status == "needs_input" else None
                 db.execute(
-                    "UPDATE tasks SET status=?,completed_at=?,lease_until=NULL,claim_token=NULL WHERE task_id=?",
-                    (status, None if status == "needs_input" else utc(), task_id),
+                    "UPDATE tasks SET status=?,completed_at=?,lease_until=NULL,claim_token=? WHERE task_id=?",
+                    (
+                        status,
+                        None if status == "needs_input" else utc(),
+                        next_token,
+                        task_id,
+                    ),
                 )
             db.execute(
                 """UPDATE outbox SET status='cancelled',next_at=NULL
