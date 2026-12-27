@@ -6,7 +6,7 @@
 
 - **监听端口**：`MCP_PORT`（默认 `8765`，仅在 Docker 内网供 `tunnel-client` 访问，**不映射到宿主机外部网卡**）。
 - **端点**：`POST /mcp`（JSON-RPC 2.0，单次请求返回 JSON 响应）。
-- **协议版本**：`2025-03-26`（同步兼容请求中传入的 `protocolVersion`，优先回显已支持版本 `2025-03-26`）。
+- **协议版本**：同时支持 MCP `2026-07-28`（`server/discover`）与 `2025-03-26`（`initialize`），在两种发现路径中均广播 `capabilities: { "tools": {}, "events": {} }`。
 
 ### 1.1 `initialize`
 

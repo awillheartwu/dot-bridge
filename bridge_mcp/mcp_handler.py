@@ -1,9 +1,13 @@
 import json
+import logging
 import re
 
 from . import __version__, signing, webhook
 from .db import identifier
 from .lan_api import TASK_PATTERN, string
+
+LOG = logging.getLogger(__name__)
+SUPPORTED_VERSIONS = ("2026-07-28", "2025-03-26")
 
 
 def schema(properties, required=None):
@@ -24,6 +28,7 @@ TASK = {"task_id": {"type": "string", "pattern": TASK_PATTERN}}
 TEXT = {"type": "string"}
 EVENT = {
     "name": "task.dispatched",
+    "description": "A new task was dispatched from the owner's workstation queue.",
     "delivery": ["webhook"],
     "inputSchema": schema(QUEUE),
     "payloadSchema": schema(
@@ -65,7 +70,8 @@ def subscribe(db, p):
     ):
         raise ValueError
     maximum = db.config.ttl * 1000
-    ttl = p.get("ttlMs", maximum)
+    raw_ttl = p.get("ttlMs")
+    ttl = maximum if raw_ttl is None else raw_ttl
     if type(ttl) is not int or ttl <= 0:
         raise ValueError
     host, _ = webhook.callback(delivery.get("url"), db.config)
@@ -118,16 +124,29 @@ def call(db, name, args):
 
 
 def dispatch(db, method, p):
+    server_info = {"name": "dot-bridge", "version": __version__}
+    capabilities = {"tools": {}, "events": {}}
     match method:
         case "initialize":
+            req_ver = p.get("protocolVersion")
+            version = req_ver if req_ver in SUPPORTED_VERSIONS else "2025-03-26"
             return {
-                "protocolVersion": "2025-03-26",
-                "capabilities": {"tools": {}, "events": {}},
-                "serverInfo": {"name": "dot-bridge", "version": __version__},
+                "protocolVersion": version,
+                "capabilities": capabilities,
+                "serverInfo": server_info,
+            }
+        case "server/discover":
+            return {
+                "supportedVersions": list(SUPPORTED_VERSIONS),
+                "capabilities": capabilities,
+                "serverInfo": server_info,
+                "_meta": {"io.modelcontextprotocol/serverInfo": server_info},
             }
         case "notifications/initialized" | "ping":
             return {}
         case "events/list":
+            if p.get("cursor") is not None:
+                raise ValueError
             return {"events": [EVENT]}
         case "events/subscribe":
             return subscribe(db, p)
@@ -171,11 +190,14 @@ def dispatch(db, method, p):
             raise LookupError
 
 
-def error(code, message, rpc_id=None):
+def error(code, message, rpc_id=None, data=None):
+    err = {"code": code, "message": message}
+    if data is not None:
+        err["data"] = data
     return 200, {
         "jsonrpc": "2.0",
         "id": rpc_id,
-        "error": {"code": code, "message": message},
+        "error": err,
     }
 
 
@@ -187,18 +209,27 @@ def handle(db, req):
         or type(req.get("id")) not in (str, int, type(None))
     ):
         return error(-32600, "Invalid request")
+    method = req["method"]
     if "id" not in req:
+        LOG.info("MCP notification method=%s", method)
         return 202, None
     rpc_id = req["id"]
     try:
-        params = req.get("params", {})
+        raw_params = req.get("params")
+        params = {} if raw_params is None else raw_params
         if not isinstance(params, dict):
             raise TypeError
-        result = dispatch(db, req["method"], params)
+        result = dispatch(db, method, params)
+        LOG.info("MCP rpc method=%s ok", method)
         return 200, {"jsonrpc": "2.0", "id": rpc_id, "result": result}
     except webhook.VerificationError:
-        return error(-32015, "Verification failed", rpc_id)
+        LOG.warning("MCP rpc method=%s code=-32015", method)
+        return error(
+            -32015, "Callback endpoint error", rpc_id, {"reason": "challenge_failed"}
+        )
     except (ValueError, TypeError):
+        LOG.warning("MCP rpc method=%s code=-32602", method)
         return error(-32602, "Invalid params", rpc_id)
     except LookupError:
+        LOG.warning("MCP rpc method=%s code=-32601", method)
         return error(-32601, "Method not found", rpc_id)
