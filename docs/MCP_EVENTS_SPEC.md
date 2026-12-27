@@ -102,7 +102,7 @@
    }
    ```
 
-订阅建立或续订时，若该订阅没有 `pending` 或 `attempting` 事件，从未读取的 `queued` 任务中选取最早一条无投递记录或记录为 `cancelled` / `exhausted` 的任务。最多补发一条唤醒，使用新事件 ID，重置尝试次数，立即排队。Dot 醒来后批量处理其余积压。
+订阅建立或续订时，若该订阅没有 `pending` 或 `attempting` 事件，从未读取的 `queued` 任务中选取最早一条无投递记录或记录为 `cancelled` / `exhausted` / `rejected (HTTP 410)` 的任务。最多补发一条唤醒，使用新事件 ID，重置尝试次数，立即排队。Dot 醒来后批量处理其余积压。
 
 ### 2.3 `events/unsubscribe`
 
@@ -170,7 +170,7 @@
        ]
      }
      ```
-   - `claim_token` 可选，兼容旧客户端。有效租约期间若提供则恒定时间校验，不符拒绝。回传成功清除租约和令牌，令牌不保存到结果。终态仅接受相同结果的幂等重放。
+   - `claim_token` 可选，兼容旧客户端。非终态写入只要提供 `claim_token` 均与当前持有令牌恒定时间校验，不符拒绝；写入 `needs_input` 时清空租约并保留令牌供持有者继续完成，终态（`completed` / `failed`）清除租约与令牌，令牌不保存到结果。终态仅接受相同结果的幂等重放。
    - 行为：校验 `task_id` 存在，写入 `task_results` 表并更新任务状态与 `completed_at`，返回 `{ "ok": true, "task_id": "...", "status": "..." }`。
 
 3. **`list_pending_tasks`**（`readOnlyHint: true, openWorldHint: false`）

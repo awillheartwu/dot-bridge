@@ -61,6 +61,23 @@ jobs:
             python -c "import sys; compile(sys.stdin.read(), 'cli/dot_bridge.py', 'exec'); print('cli OK')" \
             < cli/dot_bridge.py
 
+      - name: Run unit tests inside Python 3.12 image
+        if: github.ref != 'refs/heads/main'
+        shell: bash
+        run: |
+          set -euo pipefail
+          tar -cf - tests | docker run --rm -i --network none "$CI_IMAGE" python -c "
+          import io, sys, tarfile, tempfile, unittest
+          sys.path.insert(0, '/app')
+          with tempfile.TemporaryDirectory() as td:
+              with tarfile.open(fileobj=io.BytesIO(sys.stdin.buffer.read()), mode='r:') as tf:
+                  tf.extractall(td, filter='data')
+              suite = unittest.defaultTestLoader.discover(td + '/tests', top_level_dir=td)
+              assert suite.countTestCases() > 0, 'No tests discovered'
+              res = unittest.TextTestRunner(verbosity=1).run(suite)
+              raise SystemExit(0 if res.wasSuccessful() else 1)
+          "
+
       - name: Remove disposable validation image
         if: always() && github.ref != 'refs/heads/main'
         run: docker image rm -f "$CI_IMAGE" >/dev/null 2>&1 || true
@@ -109,6 +126,22 @@ jobs:
           docker run --rm -i --network none "$BRIDGE_IMAGE" \
             python -c "import sys; compile(sys.stdin.read(), 'cli/dot_bridge.py', 'exec'); print('cli OK')" \
             < cli/dot_bridge.py
+
+      - name: Run unit tests inside release image
+        shell: bash
+        run: |
+          set -euo pipefail
+          tar -cf - tests | docker run --rm -i --network none "$BRIDGE_IMAGE" python -c "
+          import io, sys, tarfile, tempfile, unittest
+          sys.path.insert(0, '/app')
+          with tempfile.TemporaryDirectory() as td:
+              with tarfile.open(fileobj=io.BytesIO(sys.stdin.buffer.read()), mode='r:') as tf:
+                  tf.extractall(td, filter='data')
+              suite = unittest.defaultTestLoader.discover(td + '/tests', top_level_dir=td)
+              assert suite.countTestCases() > 0, 'No tests discovered'
+              res = unittest.TextTestRunner(verbosity=1).run(suite)
+              raise SystemExit(0 if res.wasSuccessful() else 1)
+          "
 
       - name: Materialize protected runtime .env
         shell: bash

@@ -1,0 +1,674 @@
+import base64
+import hmac
+import json
+import sqlite3
+import tempfile
+import unittest
+from datetime import UTC, datetime, timedelta
+from email.message import Message
+from email.utils import format_datetime
+from pathlib import Path
+from unittest.mock import patch
+
+from bridge_mcp import lan_api, mcp_handler, signing, webhook
+from bridge_mcp.config import Config
+from bridge_mcp.db import Database, utc
+
+
+TOKEN = "a" * 64
+HOST = "connectors.api.openai.com"
+URL = f"https://{HOST}/events"
+FIXED_NOW = datetime(2026, 12, 28, 0, 0, 0, tzinfo=UTC)
+
+
+def webhook_secret(key):
+    return "whsec_" + base64.b64encode(key).decode()
+
+
+SECRET_A = webhook_secret(b"a" * 32)
+SECRET_B = webhook_secret(b"b" * 32)
+
+
+OLD_SCHEMA = """
+CREATE TABLE tasks(
+ task_id TEXT PRIMARY KEY, source TEXT NOT NULL, idempotency_key TEXT NOT NULL,
+ title TEXT NOT NULL, body TEXT NOT NULL, status TEXT NOT NULL,
+ created_at TEXT NOT NULL, read_at TEXT, completed_at TEXT,
+ UNIQUE(source,idempotency_key)
+);
+CREATE TABLE task_results(
+ task_id TEXT PRIMARY KEY REFERENCES tasks ON DELETE CASCADE, result TEXT NOT NULL
+);
+CREATE TABLE subscriptions(
+ id TEXT PRIMARY KEY, queue_id TEXT UNIQUE NOT NULL, host TEXT NOT NULL,
+ url TEXT NOT NULL, secret TEXT NOT NULL, previous_secret TEXT, previous_expires_at TEXT,
+ expires_at TEXT NOT NULL, verified_at TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE outbox(
+ event_id TEXT PRIMARY KEY, task_id TEXT UNIQUE NOT NULL REFERENCES tasks ON DELETE CASCADE,
+ subscription_id TEXT NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+ next_at TEXT, http_status INTEGER
+);
+CREATE INDEX due ON outbox(status,next_at);
+"""
+
+
+class FixedDateTime(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return FIXED_NOW if tz is None else FIXED_NOW.astimezone(tz)
+
+
+def make_config(data_dir, **overrides):
+    values = dict(
+        token=TOKEN,
+        data_dir=Path(data_dir),
+        mcp_port=8765,
+        lan_port=8766,
+        hosts=frozenset({HOST}),
+        allow_private=False,
+        ttl=3600,
+        max_tasks=2000,
+        max_instructions=65536,
+        log_level="INFO",
+        task_lease_seconds=900,
+    )
+    values.update(overrides)
+    return Config(**values)
+
+
+def make_subscription(sub_id, secret=SECRET_A, url=URL):
+    return {"id": sub_id, "host": HOST, "url": url, "secret": secret}
+
+
+def new_task(db, key, **overrides):
+    payload = {
+        "source": "t3",
+        "idempotency_key": key,
+        "title": f"Task {key}",
+        "instructions": "Complete this task",
+        "context": {},
+        "reply_hint": "",
+    }
+    payload.update(overrides)
+    code, data = lan_api.create(db, payload)
+    if code not in (200, 201):
+        raise AssertionError(f"unexpected create response: {code} {data}")
+    return data["task_id"]
+
+
+class BridgeCase(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="dot-bridge-test-")
+        self.addCleanup(tmp.cleanup)
+        self.data_dir = Path(tmp.name)
+        self.config = make_config(self.data_dir)
+
+    def make_db(self, **overrides):
+        return Database(make_config(self.data_dir, **overrides))
+
+
+class TestSigning(BridgeCase):
+    def test_secret_length_boundaries(self):
+        for length in (24, 64):
+            key = bytes(range(length))
+            secret = webhook_secret(key)
+            self.assertEqual(signing.decode(secret), key)
+
+        key64 = base64.b64encode(b"x" * 64).decode()
+        invalid = (
+            None,
+            base64.b64encode(b"x" * 24).decode(),
+            "whsec_" + base64.b64encode(b"x" * 23).decode(),
+            "whsec_" + base64.b64encode(b"x" * 65).decode(),
+            "whsec_***",
+            "whsec_" + key64.rstrip("="),
+        )
+        for secret in invalid:
+            with self.subTest(secret=secret), self.assertRaises(ValueError):
+                signing.decode(secret)
+
+    def test_single_and_rotated_signatures(self):
+        current = b"c" * 32
+        previous = b"p" * 32
+        sub = {
+            "id": "sub_" + "1" * 32,
+            "secret": webhook_secret(current),
+            "previous_secret": webhook_secret(previous),
+            "previous_expires_at": utc(60_000),
+        }
+        body = b'{"kind":"task_dispatch","task_id":"task-0123456789abcdef0123456789abcdef"}'
+        with patch("bridge_mcp.signing.time.time", return_value=1_767_225_600):
+            headers = signing.headers(sub, "evt_test", body, utc())
+
+        timestamp = "1767225600"
+        signed = f"evt_test.{timestamp}.".encode("ascii") + body
+
+        def signature(key):
+            digest = hmac.digest(key, signed, "sha256")
+            return "v1," + base64.b64encode(digest).decode("ascii")
+
+        self.assertEqual(headers["webhook-id"], "evt_test")
+        self.assertEqual(headers["webhook-timestamp"], timestamp)
+        self.assertEqual(headers["Content-Type"], "application/json")
+        self.assertEqual(headers["X-MCP-Subscription-Id"], sub["id"])
+        self.assertEqual(
+            headers["webhook-signature"], f"{signature(current)} {signature(previous)}"
+        )
+
+        sub["previous_expires_at"] = utc(-1_000)
+        with patch("bridge_mcp.signing.time.time", return_value=1_767_225_600):
+            expired = signing.headers(sub, "evt_test", body, utc())
+        self.assertEqual(expired["webhook-signature"], signature(current))
+
+
+class TestMcpDiscoveryAndSubscription(BridgeCase):
+    def test_discovery_defaults_and_subscription(self):
+        db = self.make_db()
+
+        def rpc(rpc_id, method, params):
+            return mcp_handler.handle(
+                db,
+                {"jsonrpc": "2.0", "id": rpc_id, "method": method, "params": params},
+            )
+
+        code, initialized = rpc(
+            1, "initialize", {"protocolVersion": "2026-07-28"}
+        )
+        self.assertEqual(code, 200)
+        result = initialized["result"]
+        self.assertEqual(result["protocolVersion"], "2026-07-28")
+        self.assertEqual(result["capabilities"], {"tools": {}, "events": {}})
+        self.assertEqual(result["serverInfo"]["name"], "dot-bridge")
+
+        code, discovered = rpc(2, "server/discover", None)
+        self.assertEqual(code, 200)
+        self.assertEqual(
+            discovered["result"]["supportedVersions"],
+            ["2026-07-28", "2025-03-26"],
+        )
+        self.assertEqual(discovered["result"]["capabilities"], result["capabilities"])
+
+        code, events = rpc(3, "events/list", None)
+        self.assertEqual(code, 200)
+        event = events["result"]["events"][0]
+        self.assertEqual(event["name"], "task.dispatched")
+        self.assertTrue(event["description"])
+        self.assertEqual(event["delivery"], ["webhook"])
+
+        params = {
+            "name": "task.dispatched",
+            "arguments": {"queue_id": "default"},
+            "delivery": {"mode": "webhook", "url": URL, "secret": SECRET_A},
+            "ttlMs": None,
+        }
+        with patch.object(mcp_handler.webhook, "verify", return_value=None) as verify:
+            code, subscribed = rpc(4, "events/subscribe", params)
+        self.assertEqual(code, 200)
+        sub = subscribed["result"]
+        self.assertRegex(sub["id"], r"^sub_[a-f0-9]{32}$")
+        self.assertIsNone(sub["cursor"])
+        self.assertFalse(sub["truncated"])
+        verify.assert_called_once()
+        with db.connect() as conn:
+            row = conn.execute(
+                "SELECT url, secret, expires_at, verified_at FROM subscriptions WHERE id=?",
+                (sub["id"],),
+            ).fetchone()
+        self.assertEqual(row["url"], URL)
+        self.assertEqual(row["secret"], SECRET_A)
+        verified_at = datetime.fromisoformat(row["verified_at"].replace("Z", "+00:00"))
+        expires_at = datetime.fromisoformat(row["expires_at"].replace("Z", "+00:00"))
+        self.assertAlmostEqual(
+            (expires_at - verified_at).total_seconds(), self.config.ttl, delta=0.01
+        )
+
+        with patch.object(
+            mcp_handler.webhook, "verify", side_effect=webhook.VerificationError
+        ):
+            code, failed = rpc(5, "events/subscribe", params)
+        self.assertEqual(code, 200)
+        self.assertEqual(failed["error"]["code"], -32015)
+        self.assertEqual(failed["error"]["data"], {"reason": "challenge_failed"})
+        with db.connect() as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM subscriptions").fetchone()[0], 1)
+
+    def test_late_410_does_not_remove_renewed_subscription(self):
+        db = self.make_db()
+        sub_id = "sub_" + "1" * 32
+        db.subscribe(make_subscription(sub_id), 60_000)
+        task_id = new_task(db, "stale-410")
+        stale_event = db.claim()
+        self.assertEqual(stale_event["version"], 1)
+
+        renewed = db.subscribe(make_subscription(sub_id, SECRET_B), 120_000)
+        self.assertEqual(renewed["id"], sub_id)
+        with db.connect() as conn:
+            row = conn.execute(
+                "SELECT version, secret, previous_secret FROM subscriptions WHERE id=?",
+                (sub_id,),
+            ).fetchone()
+        self.assertEqual(row["version"], 2)
+        self.assertEqual(row["secret"], SECRET_B)
+        self.assertEqual(row["previous_secret"], SECRET_A)
+
+        db.finish(stale_event, "rejected", 410)
+        with db.connect() as conn:
+            row = conn.execute(
+                "SELECT version FROM subscriptions WHERE id=?", (sub_id,)
+            ).fetchone()
+        self.assertIsNotNone(row)
+        self.assertEqual(row["version"], 2)
+        self.assertEqual(db.detail(task_id)["delivery"]["http_status"], 410)
+
+        new_task(db, "current-410")
+        current_event = db.claim()
+        self.assertEqual(current_event["version"], 2)
+        db.finish(current_event, "rejected", 410)
+        with db.connect() as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM subscriptions").fetchone()[0], 0)
+
+
+class TestLanApi(BridgeCase):
+    def test_authorized_rejects_missing_wrong_and_multiple_headers(self):
+        valid = Message()
+        valid.add_header("Authorization", f"Bearer {self.config.token}")
+        self.assertTrue(lan_api.authorized(valid, self.config))
+        self.assertFalse(lan_api.authorized(Message(), self.config))
+
+        wrong = Message()
+        wrong.add_header("Authorization", "Bearer " + "b" * 64)
+        self.assertFalse(lan_api.authorized(wrong, self.config))
+
+        multiple = Message()
+        multiple.add_header("Authorization", f"Bearer {self.config.token}")
+        multiple.add_header("Authorization", f"Bearer {self.config.token}")
+        self.assertFalse(lan_api.authorized(multiple, self.config))
+
+    def test_task_idempotency_and_validation(self):
+        db = self.make_db()
+        payload = {
+            "source": "t3",
+            "idempotency_key": "idem-1",
+            "title": "First",
+            "instructions": "Do the work",
+        }
+
+        def post(body):
+            return lan_api.handle(db, "POST", "/api/tasks", lambda: body)
+
+        code, created = post(payload)
+        self.assertEqual(code, 201)
+        self.assertRegex(created["task_id"], r"^task-[a-f0-9]{32}$")
+        self.assertEqual(created["status"], "queued")
+        self.assertFalse(created["delivery_scheduled"])
+
+        code, replayed = post(payload)
+        self.assertEqual(code, 200)
+        self.assertEqual(replayed, created)
+
+        code, other_source = post({**payload, "source": "manual"})
+        self.assertEqual(code, 201)
+        self.assertNotEqual(other_source["task_id"], created["task_id"])
+
+        code, conflict = post({**payload, "instructions": "Different"})
+        self.assertEqual(code, 409)
+        self.assertEqual(conflict, {"error": "idempotency conflict"})
+
+        with self.assertRaises(ValueError):
+            post({**payload, "idempotency_key": "bad-source", "source": "shell"})
+        for field, value in (
+            ("idempotency_key", "x" * 257),
+            ("title", "x" * 1025),
+            ("instructions", "x" * (self.config.max_instructions + 1)),
+        ):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                post({**payload, "idempotency_key": f"overlong-{field}", field: value})
+
+
+class TestMigrationAndClaimLease(BridgeCase):
+    def test_old_schema_migration_is_idempotent(self):
+        db_path = self.data_dir / "state.sqlite"
+        task_id = "task-" + "a" * 32
+        body = json.dumps(
+            {
+                "source": "manual",
+                "idempotency_key": "legacy-key",
+                "title": "Legacy",
+                "instructions": "Preserve me",
+                "context": {},
+                "reply_hint": "",
+            },
+            sort_keys=True,
+        )
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.executescript(OLD_SCHEMA)
+            conn.execute(
+                """INSERT INTO tasks
+                (task_id, source, idempotency_key, title, body, status, created_at, read_at, completed_at)
+                VALUES (?, 'manual', 'legacy-key', 'Legacy', ?, 'queued', ?, NULL, NULL)""",
+                (task_id, body, utc()),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        first = Database(self.config)
+        with first.connect() as conn:
+            columns_before = [dict(row) for row in conn.execute("PRAGMA table_info(tasks)")]
+            row_before = dict(
+                conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+            )
+        names = {column["name"] for column in columns_before}
+        self.assertTrue({"lease_until", "claim_token"} <= names)
+        self.assertEqual(row_before["body"], body)
+        self.assertEqual(row_before["status"], "queued")
+
+        second = Database(self.config)
+        with second.connect() as conn:
+            columns_after = [dict(row) for row in conn.execute("PRAGMA table_info(tasks)")]
+            row_after = dict(
+                conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+            )
+        self.assertEqual(columns_after, columns_before)
+        self.assertEqual(row_after, row_before)
+
+    def test_exclusive_claim_lease_and_claim_token(self):
+        db = self.make_db()
+        task_id = new_task(db, "claim-work")
+
+        first = mcp_handler.call(db, "get_task", {"task_id": task_id})
+        self.assertTrue(first["claimed"])
+        self.assertFalse(first["already_claimed"])
+        self.assertRegex(first["claim_token"], r"^clm_[a-f0-9]{32}$")
+        token_a = first["claim_token"]
+        read_at = db.detail(task_id)["read_at"]
+
+        second = mcp_handler.call(db, "get_task", {"task_id": task_id})
+        self.assertFalse(second["claimed"])
+        self.assertTrue(second["already_claimed"])
+        self.assertNotIn("claim_token", second)
+        self.assertEqual(second["lease_until"], first["lease_until"])
+
+        with db.connect() as conn:
+            conn.execute(
+                "UPDATE tasks SET lease_until=? WHERE task_id=?", (utc(-1_000), task_id)
+            )
+        replaced = mcp_handler.call(db, "get_task", {"task_id": task_id})
+        self.assertTrue(replaced["claimed"])
+        self.assertFalse(replaced["already_claimed"])
+        token_b = replaced["claim_token"]
+        self.assertNotEqual(token_b, token_a)
+        self.assertEqual(db.detail(task_id)["read_at"], read_at)
+
+        needs = mcp_handler.call(
+            db,
+            "report_task_result",
+            {
+                "task_id": task_id,
+                "claim_token": token_b,
+                "status": "needs_input",
+                "summary": "Need an answer",
+            },
+        )
+        self.assertEqual(needs, {"ok": True, "task_id": task_id, "status": "needs_input"})
+        waiting = mcp_handler.call(db, "get_task", {"task_id": task_id})
+        self.assertFalse(waiting["claimed"])
+        self.assertFalse(waiting["already_claimed"])
+        self.assertNotIn("claim_token", waiting)
+
+        with self.assertRaisesRegex(ValueError, "Invalid claim token"):
+            mcp_handler.call(
+                db,
+                "report_task_result",
+                {
+                    "task_id": task_id,
+                    "claim_token": token_a,
+                    "status": "completed",
+                    "summary": "Stale completion",
+                },
+            )
+        self.assertEqual(db.detail(task_id)["status"], "needs_input")
+
+        completion = {
+            "task_id": task_id,
+            "claim_token": token_b,
+            "status": "completed",
+            "summary": "Done",
+            "details": "Finished safely",
+        }
+        completed = mcp_handler.call(db, "report_task_result", completion)
+        self.assertEqual(completed, {"ok": True, "task_id": task_id, "status": "completed"})
+        detail = db.detail(task_id)
+        self.assertEqual(detail["status"], "completed")
+        self.assertIsNone(detail["lease_until"])
+        self.assertIsNotNone(detail["completed_at"])
+        self.assertNotIn("claim_token", detail["result"])
+        with db.connect() as conn:
+            row = conn.execute(
+                "SELECT lease_until, claim_token FROM tasks WHERE task_id=?", (task_id,)
+            ).fetchone()
+        self.assertIsNone(row["lease_until"])
+        self.assertIsNone(row["claim_token"])
+
+        completed_at = detail["completed_at"]
+        replayed = mcp_handler.call(db, "report_task_result", completion)
+        self.assertEqual(replayed, completed)
+        self.assertEqual(db.detail(task_id)["completed_at"], completed_at)
+        self.assertEqual(db.detail(task_id)["result"], detail["result"])
+
+        legacy_id = new_task(db, "legacy-client")
+        self.assertTrue(
+            mcp_handler.call(db, "get_task", {"task_id": legacy_id})["claimed"]
+        )
+        legacy = mcp_handler.call(
+            db,
+            "report_task_result",
+            {"task_id": legacy_id, "status": "completed", "summary": "Legacy accepted"},
+        )
+        self.assertEqual(legacy["status"], "completed")
+
+
+class TestPendingTasksAndBacklog(BridgeCase):
+    def test_pending_list_fifo_pagination_and_filters(self):
+        db = self.make_db()
+        task_ids = [new_task(db, f"pending-{index}") for index in range(1, 8)]
+        t1, t2, t3, t4, t5, t6, t7 = task_ids
+
+        mcp_handler.call(
+            db,
+            "report_task_result",
+            {"task_id": t2, "status": "completed", "summary": "done"},
+        )
+        claimed = mcp_handler.call(db, "get_task", {"task_id": t3})
+        self.assertTrue(claimed["claimed"])
+        mcp_handler.call(
+            db,
+            "report_task_result",
+            {"task_id": t5, "status": "failed", "summary": "failed"},
+        )
+        mcp_handler.call(
+            db,
+            "report_task_result",
+            {"task_id": t6, "status": "needs_input", "summary": "waiting"},
+        )
+
+        page_one = mcp_handler.call(db, "list_pending_tasks", {"limit": 2})
+        self.assertEqual([task["task_id"] for task in page_one["tasks"]], [t1, t4])
+        self.assertTrue(page_one["has_more"])
+        self.assertEqual(page_one["needs_input_count"], 1)
+
+        page_two = mcp_handler.call(
+            db, "list_pending_tasks", {"limit": 2, "offset": 2}
+        )
+        self.assertEqual([task["task_id"] for task in page_two["tasks"]], [t7])
+        self.assertFalse(page_two["has_more"])
+        self.assertEqual(page_two["needs_input_count"], 1)
+
+        expanded = mcp_handler.call(
+            db,
+            "list_pending_tasks",
+            {"limit": 10, "include_needs_input": True, "include_leased": True},
+        )
+        self.assertEqual(
+            [task["task_id"] for task in expanded["tasks"]],
+            [t1, t3, t4, t6, t7],
+        )
+        for task in expanded["tasks"]:
+            self.assertNotIn("claim_token", task)
+
+    def test_resubscribe_coalesces_backlog_and_skips_settled(self):
+        db = self.make_db()
+        sub1 = "sub_" + "1" * 32
+        db.subscribe(make_subscription(sub1), 60_000)
+
+        claimed_before = new_task(db, "claimed-before")
+        self.assertTrue(
+            mcp_handler.call(db, "get_task", {"task_id": claimed_before})["claimed"]
+        )
+        completed = new_task(db, "completed-before")
+        failed = new_task(db, "failed-before")
+        needs_input = new_task(db, "needs-input-before")
+        for task_id, status in (
+            (completed, "completed"),
+            (failed, "failed"),
+            (needs_input, "needs_input"),
+        ):
+            mcp_handler.call(
+                db,
+                "report_task_result",
+                {"task_id": task_id, "status": status, "summary": status},
+            )
+        queued_before = new_task(db, "queued-before")
+
+        db.unsubscribe(sub1)
+        self.assertEqual(db.detail(queued_before)["delivery"]["status"], "cancelled")
+        claimed_later = new_task(db, "claimed-while-disconnected")
+        self.assertTrue(
+            mcp_handler.call(db, "get_task", {"task_id": claimed_later})["claimed"]
+        )
+        backlog_one = new_task(db, "backlog-one")
+        backlog_two = new_task(db, "backlog-two")
+
+        def pending_events():
+            with db.connect() as conn:
+                return [
+                    dict(row)
+                    for row in conn.execute(
+                        "SELECT * FROM outbox WHERE status IN ('pending','attempting')"
+                    )
+                ]
+
+        sub2 = "sub_" + "2" * 32
+        db.subscribe(make_subscription(sub2), 60_000)
+        pending = pending_events()
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]["task_id"], queued_before)
+        first_event_id = pending[0]["event_id"]
+
+        rejected_event = db.claim()
+        self.assertEqual(rejected_event["task_id"], queued_before)
+        db.finish(rejected_event, "rejected", 410)
+        with db.connect() as conn:
+            self.assertEqual(
+                conn.execute("SELECT count(*) FROM subscriptions").fetchone()[0], 0
+            )
+
+        terminal_after = new_task(db, "terminal-after-410")
+        mcp_handler.call(
+            db,
+            "report_task_result",
+            {"task_id": terminal_after, "status": "completed", "summary": "done"},
+        )
+        backlog_three = new_task(db, "backlog-three")
+
+        sub3 = "sub_" + "3" * 32
+        db.subscribe(make_subscription(sub3), 60_000)
+        pending = pending_events()
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]["task_id"], queued_before)
+        self.assertEqual(pending[0]["subscription_id"], sub3)
+        self.assertEqual(pending[0]["attempts"], 0)
+        self.assertIsNone(pending[0]["http_status"])
+        self.assertNotEqual(pending[0]["event_id"], first_event_id)
+        self.assertIn(
+            pending[0]["task_id"],
+            {queued_before, backlog_one, backlog_two, backlog_three},
+        )
+        settled = {
+            claimed_before,
+            completed,
+            failed,
+            needs_input,
+            claimed_later,
+            terminal_after,
+        }
+        self.assertTrue(settled.isdisjoint({row["task_id"] for row in pending}))
+
+
+class TestWebhook(BridgeCase):
+    def test_callback_allowlist_and_retry_after(self):
+        self.assertEqual(
+            webhook.callback(f"{URL}?queue=default", self.config),
+            (HOST, "/events?queue=default"),
+        )
+        self.assertEqual(
+            webhook.callback(f"https://{HOST}:443/events", self.config),
+            (HOST, "/events"),
+        )
+        for bad_url in (
+            f"http://{HOST}/events",
+            "https://example.com/events",
+            f"https://user:pass@{HOST}/events",
+            f"https://user@{HOST}/events",
+            f"https://{HOST}:8443/events",
+        ):
+            with self.subTest(url=bad_url), self.assertRaises(ValueError):
+                webhook.callback(bad_url, self.config)
+
+        with patch("bridge_mcp.webhook.datetime", FixedDateTime):
+            self.assertEqual(webhook.retry_after_seconds(" 7 "), 7)
+            self.assertEqual(webhook.retry_after_seconds("0"), 1)
+            self.assertEqual(webhook.retry_after_seconds("301"), 300)
+            self.assertEqual(webhook.retry_after_seconds("9" * 400), 300)
+            future = format_datetime(FIXED_NOW + timedelta(seconds=42), usegmt=True)
+            self.assertEqual(webhook.retry_after_seconds(future), 42)
+            past = format_datetime(FIXED_NOW - timedelta(seconds=30), usegmt=True)
+            self.assertEqual(webhook.retry_after_seconds(past), 1)
+            far = format_datetime(FIXED_NOW + timedelta(seconds=600), usegmt=True)
+            self.assertEqual(webhook.retry_after_seconds(far), 300)
+            self.assertIsNone(webhook.retry_after_seconds("invalid"))
+            self.assertIsNone(webhook.retry_after_seconds("-5"))
+
+    def test_deliver_backoff_and_exhaustion(self):
+        db = self.make_db()
+        event = {
+            "event_id": "evt_" + "1" * 32,
+            "task_id": "task-" + "2" * 32,
+            "queue_id": "default",
+            "source": "t3",
+            "created_at": utc(),
+            "attempts": 0,
+        }
+        cases = (
+            ((429, None), 0, ("pending", 429, 5)),
+            ((503, None), 1, ("pending", 503, 15)),
+            ((500, None), 2, ("pending", 500, 45)),
+            ((502, None), 3, ("pending", 502, 120)),
+            ((429, 20), 0, ("pending", 429, 20)),
+            ((503, 2), 1, ("pending", 503, 15)),
+            ((500, 999), 3, ("pending", 500, 300)),
+            ((503, None), 4, ("exhausted", 503, None)),
+        )
+        for (code, retry_after), attempts, expected in cases:
+            event["attempts"] = attempts
+            with patch.object(
+                webhook, "_post_bounded", return_value=(code, retry_after)
+            ):
+                with self.subTest(code=code, attempts=attempts, retry_after=retry_after):
+                    self.assertEqual(webhook.deliver(db, event), expected)
+
+
+if __name__ == "__main__":
+    unittest.main()
