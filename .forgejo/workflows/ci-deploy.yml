@@ -1,0 +1,225 @@
+name: Verify and deploy dot-bridge on NAS
+
+on:
+  push:
+    branches: [dev, main]
+  pull_request:
+    branches: [dev, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Validate config, Python bytecode and image build
+    concurrency:
+      group: dot-bridge-verify-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    # Runner mounts host Docker socket; never run untrusted fork PRs.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, linux, docker]
+    container:
+      image: node:22-bookworm
+    timeout-minutes: 15
+    env:
+      DOCKER_API_VERSION: '1.43'
+      DOCKER_BUILDKIT: '0'
+      CI_IMAGE: dot-bridge:ci-${{ github.sha }}
+    steps:
+      - name: Check out repository
+        uses: https://github.com/actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Validate CI helper script syntax
+        run: sh -n scripts/ci/install-docker.sh
+
+      - name: Reuse cached Docker CLI and Compose v2
+        run: sh scripts/ci/install-docker.sh
+
+      - name: Validate Compose configuration
+        run: docker compose --env-file .env.example config --quiet
+
+      - name: Build disposable validation image (non-deploy refs)
+        if: github.ref != 'refs/heads/main'
+        run: docker build -t "$CI_IMAGE" .
+
+      - name: Compile-check bridge_mcp and workstation CLI inside Python 3.12 image
+        if: github.ref != 'refs/heads/main'
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm --network none "$CI_IMAGE" \
+            python -m compileall -q /app/bridge_mcp
+          docker run --rm -i --network none "$CI_IMAGE" \
+            python -c "import sys; compile(sys.stdin.read(), 'cli/dot_bridge.py', 'exec')" \
+            < cli/dot_bridge.py
+
+      - name: Remove disposable validation image
+        if: always() && github.ref != 'refs/heads/main'
+        run: docker image rm -f "$CI_IMAGE" >/dev/null 2>&1 || true
+
+  deploy:
+    name: Build and deploy dot-bridge on NAS
+    needs: verify
+    concurrency:
+      group: dot-bridge-nas-production-deploy
+      cancel-in-progress: false
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: [self-hosted, linux, docker]
+    container:
+      image: node:22-bookworm
+    timeout-minutes: 20
+    env:
+      DOCKER_API_VERSION: '1.43'
+      DOCKER_BUILDKIT: '0'
+      BRIDGE_IMAGE: dot-bridge:${{ github.sha }}
+    steps:
+      - name: Check out verified commit
+        uses: https://github.com/actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Reuse cached Docker CLI and Compose v2
+        run: sh scripts/ci/install-docker.sh
+
+      - name: Build immutable release image
+        run: docker build -t "$BRIDGE_IMAGE" .
+
+      - name: Compile-check bridge_mcp and workstation CLI inside release image
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm --network none "$BRIDGE_IMAGE" \
+            python -m compileall -q /app/bridge_mcp
+          docker run --rm -i --network none "$BRIDGE_IMAGE" \
+            python -c "import sys; compile(sys.stdin.read(), 'cli/dot_bridge.py', 'exec')" \
+            < cli/dot_bridge.py
+
+      - name: Materialize protected runtime .env
+        shell: bash
+        env:
+          OPENAI_TUNNEL_ID: ${{ secrets.OPENAI_TUNNEL_ID }}
+          OPENAI_TUNNEL_API_KEY: ${{ secrets.OPENAI_TUNNEL_API_KEY }}
+          BRIDGE_DISPATCH_TOKEN: ${{ secrets.BRIDGE_DISPATCH_TOKEN }}
+          LAN_API_PORT: ${{ vars.LAN_API_PORT }}
+          ALLOWED_CALLBACK_HOSTS: ${{ vars.ALLOWED_CALLBACK_HOSTS }}
+          ALLOW_PRIVATE_CALLBACK_IPS: ${{ vars.ALLOW_PRIVATE_CALLBACK_IPS }}
+          LOG_LEVEL: ${{ vars.LOG_LEVEL }}
+          HTTP_PROXY: ${{ vars.HTTP_PROXY }}
+          HTTPS_PROXY: ${{ vars.HTTPS_PROXY }}
+          TUNNEL_CLIENT_IMAGE: ${{ vars.TUNNEL_CLIENT_IMAGE }}
+        run: |
+          set -euo pipefail
+          umask 077
+          for required in OPENAI_TUNNEL_ID OPENAI_TUNNEL_API_KEY BRIDGE_DISPATCH_TOKEN; do
+            if [ -z "${!required:-}" ]; then
+              echo "Missing required repository secret: ${required}" >&2
+              exit 1
+            fi
+          done
+          if ! [[ "$BRIDGE_DISPATCH_TOKEN" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            echo "BRIDGE_DISPATCH_TOKEN must be a 64-character hex string" >&2
+            exit 1
+          fi
+          rm -f .env
+          {
+            printf 'BRIDGE_IMAGE=%s\n' "$BRIDGE_IMAGE"
+            printf 'OPENAI_TUNNEL_ID=%s\n' "$OPENAI_TUNNEL_ID"
+            printf 'OPENAI_TUNNEL_API_KEY=%s\n' "$OPENAI_TUNNEL_API_KEY"
+            printf 'BRIDGE_DISPATCH_TOKEN=%s\n' "$BRIDGE_DISPATCH_TOKEN"
+            [ -n "${LAN_API_PORT:-}" ] && printf 'LAN_API_PORT=%s\n' "$LAN_API_PORT"
+            [ -n "${ALLOWED_CALLBACK_HOSTS:-}" ] && printf 'ALLOWED_CALLBACK_HOSTS=%s\n' "$ALLOWED_CALLBACK_HOSTS"
+            [ -n "${ALLOW_PRIVATE_CALLBACK_IPS:-}" ] && printf 'ALLOW_PRIVATE_CALLBACK_IPS=%s\n' "$ALLOW_PRIVATE_CALLBACK_IPS"
+            [ -n "${LOG_LEVEL:-}" ] && printf 'LOG_LEVEL=%s\n' "$LOG_LEVEL"
+            [ -n "${HTTP_PROXY:-}" ] && printf 'HTTP_PROXY=%s\n' "$HTTP_PROXY"
+            [ -n "${HTTPS_PROXY:-}" ] && printf 'HTTPS_PROXY=%s\n' "$HTTPS_PROXY"
+            [ -n "${TUNNEL_CLIENT_IMAGE:-}" ] && printf 'TUNNEL_CLIENT_IMAGE=%s\n' "$TUNNEL_CLIENT_IMAGE"
+          } > .env
+          chmod 600 .env
+          docker compose config --quiet
+
+      - name: Pull tunnel-client image and deploy stack
+        id: deploy_stack
+        shell: bash
+        run: |
+          set -euo pipefail
+          prev_cid=$(docker compose ps -q bridge-mcp 2>/dev/null || true)
+          prev_image=''
+          if [ -n "$prev_cid" ]; then
+            prev_image=$(docker inspect --format '{{.Config.Image}}' "$prev_cid" 2>/dev/null || true)
+          fi
+          printf 'prev_image=%s\n' "$prev_image" >> "$GITHUB_OUTPUT"
+          docker compose pull tunnel-client
+          docker compose up -d --no-build --remove-orphans
+
+      - name: Wait for bridge readiness and tunnel-client startup
+        shell: bash
+        env:
+          PREV_IMAGE: ${{ steps.deploy_stack.outputs.prev_image }}
+        run: |
+          set -euo pipefail
+          bridge_cid=$(docker compose ps -q bridge-mcp)
+          tunnel_cid=$(docker compose ps -q tunnel-client)
+          test -n "$bridge_cid"
+          test -n "$tunnel_cid"
+
+          ready=0
+          for attempt in $(seq 1 30); do
+            bridge_ok=0
+            tunnel_status=$(docker inspect --format '{{.State.Status}}' "$tunnel_cid" 2>/dev/null || echo "unknown")
+            if docker exec "$bridge_cid" python -c "import http.client,os; p=int(os.getenv('LAN_API_PORT','8766')); c=http.client.HTTPConnection('127.0.0.1',p,timeout=3); c.request('GET','/healthz'); r1=c.getresponse(); r1.read(); c2=http.client.HTTPConnection('127.0.0.1',p,timeout=3); c2.request('GET','/readyz'); r2=c2.getresponse(); r2.read(); raise SystemExit(0 if r1.status==200 and r2.status==200 else 1)" >/dev/null 2>&1; then
+              bridge_ok=1
+            fi
+            if [ "$bridge_ok" -eq 1 ] && [ "$tunnel_status" = "running" ]; then
+              sleep 3
+              tunnel_status=$(docker inspect --format '{{.State.Status}}' "$tunnel_cid" 2>/dev/null || echo "unknown")
+              if [ "$tunnel_status" = "running" ]; then
+                echo "dot-bridge stack is ready (attempt ${attempt}/30)"
+                docker tag "$BRIDGE_IMAGE" dot-bridge:latest
+                ready=1
+                break
+              fi
+            fi
+            sleep 2
+          done
+
+          if [ "$ready" -ne 1 ]; then
+            echo "$BRIDGE_IMAGE did not become ready after 30 attempts" >&2
+            for svc in bridge-mcp tunnel-client; do
+              cid=$(docker compose ps -q "$svc" || true)
+              if [ -n "$cid" ]; then
+                echo "--- ${svc} state ---" >&2
+                docker inspect --format 'image={{.Config.Image}} status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} restarts={{.RestartCount}}' "$cid" >&2 || true
+                echo "--- ${svc} recent logs (sanitized) ---" >&2
+                docker logs --tail 30 "$cid" 2>&1 | sed -E 's/(sk-[A-Za-z0-9._-]+|whsec_[A-Za-z0-9+/=_-]+|tunnel_[A-Za-z0-9_-]+|[0-9a-fA-F]{64})/[REDACTED]/g' >&2 || true
+              fi
+            done
+            if [ -n "${PREV_IMAGE:-}" ] && [ "$PREV_IMAGE" != "$BRIDGE_IMAGE" ] && docker image inspect "$PREV_IMAGE" >/dev/null 2>&1; then
+              echo "Rolling back bridge-mcp to previous image: $PREV_IMAGE" >&2
+              BRIDGE_IMAGE="$PREV_IMAGE" docker compose up -d --no-build --remove-orphans >&2 || true
+            fi
+            exit 1
+          fi
+
+      - name: Keep latest, running image and three newest SHA tags
+        shell: bash
+        run: |
+          set -euo pipefail
+          bridge_cid=$(docker compose ps -q bridge-mcp)
+          running=$(docker inspect --format '{{.Image}}' "$bridge_cid")
+          test -n "$running"
+          docker image ls --no-trunc --format '{{.Tag}} {{.ID}} {{.CreatedAt}}' dot-bridge \
+            | LC_ALL=C sort -k3,4r \
+            | awk -v running="$running" 'length($1) == 40 && $1 ~ /^[0-9a-f]+$/ {
+                if (++count > 3 && $2 != running) print "dot-bridge:" $1
+              }' \
+            | xargs -r docker rmi
+
+      - name: Remove runner credentials
+        if: always()
+        run: rm -f .env

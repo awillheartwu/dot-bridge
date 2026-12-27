@@ -1,8 +1,16 @@
+name: dot-bridge
+
 services:
   bridge-mcp:
+    image: "${BRIDGE_IMAGE:-dot-bridge:latest}"
     build: .
     restart: unless-stopped
     stop_grace_period: 30s
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
     environment:
       BRIDGE_DISPATCH_TOKEN: "${BRIDGE_DISPATCH_TOKEN:?required}"
       MCP_PORT: "${MCP_PORT:-8765}"
@@ -21,8 +29,10 @@ services:
       - dot-bridge-data:/data
 
   tunnel-client:
-    image: ghcr.io/openai/tunnel-client:latest
+    image: "${TUNNEL_CLIENT_IMAGE:-ghcr.io/openai/tunnel-client:latest}"
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     depends_on:
       bridge-mcp:
         condition: service_healthy

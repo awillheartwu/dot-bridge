@@ -6,6 +6,6 @@ WORKDIR /app
 COPY bridge_mcp/ bridge_mcp/
 VOLUME ["/data"]
 USER bridge
-HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
+HEALTHCHECK --interval=15s --timeout=5s --start-period=3s --retries=3 \
     CMD ["python", "-c", "import http.client,os; c=http.client.HTTPConnection('localhost',int(os.getenv('LAN_API_PORT','8766')),timeout=3); c.request('GET','/readyz'); exit(c.getresponse().status != 200)"]
 CMD ["python", "-m", "bridge_mcp"]
