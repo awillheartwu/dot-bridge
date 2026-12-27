@@ -971,10 +971,35 @@ class TestLanCors(BridgeCase):
         self.assertEqual(code, 401)
         self.assertEqual(hdrs.get("Access-Control-Allow-Origin"), "t3code://app")
 
+        # Packaged T3 Desktop strips Origin on outbound http://*/* requests.
+        code, hdrs, raw = self._dispatch_http(db, "OPTIONS", "/api/status", [])
+        self.assertEqual(code, 204)
+        self.assertEqual(raw, b"")
+        self.assertEqual(hdrs.get("Access-Control-Allow-Origin"), "t3code://app")
+        self.assertEqual(hdrs.get("Vary"), "Origin")
+        self.assertEqual(
+            hdrs.get("Access-Control-Allow-Methods"), "GET, POST, OPTIONS"
+        )
+        self.assertEqual(
+            hdrs.get("Access-Control-Allow-Headers"), "Authorization, Content-Type"
+        )
+        self.assertEqual(hdrs.get("Access-Control-Max-Age"), "600")
+
+        code, hdrs, raw = self._dispatch_http(
+            db, "GET", "/api/status", [("Authorization", f"Bearer {TOKEN}")]
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(hdrs.get("Access-Control-Allow-Origin"), "t3code://app")
+        self.assertEqual(json.loads(raw.decode())["version"], "0.1.0")
+
+        code, hdrs, _ = self._dispatch_http(db, "GET", "/api/status", [])
+        self.assertEqual(code, 401)
+        self.assertEqual(hdrs.get("Access-Control-Allow-Origin"), "t3code://app")
+
     def test_lan_api_cors_rejects_disallowed_origins_and_env_config(self):
         db = self.make_db(cors_origins=frozenset({"https://dashboard.example:8443"}))
         for bad_headers in (
-            [],
+            [("Origin", "null")],
             [("Origin", "https://evil.example")],
             [("Origin", "http://127.0.0.1.evil.example")],
             [("Origin", "t3code://app/extra")],
@@ -1005,11 +1030,14 @@ class TestLanCors(BridgeCase):
             hdrs.get("Access-Control-Allow-Origin"), "https://dashboard.example:8443"
         )
 
-        code, hdrs, _ = self._dispatch_http(
-            db, "OPTIONS", "/healthz", [("Origin", "t3code://app")]
-        )
-        self.assertEqual(code, 404)
-        self.assertNotIn("Access-Control-Allow-Origin", hdrs)
+        for hdr_list in ([("Origin", "t3code://app")], []):
+            code, hdrs, _ = self._dispatch_http(db, "OPTIONS", "/healthz", hdr_list)
+            self.assertEqual(code, 404)
+            self.assertNotIn("Access-Control-Allow-Origin", hdrs)
+
+            code, hdrs, _ = self._dispatch_http(db, "GET", "/healthz", hdr_list)
+            self.assertEqual(code, 200)
+            self.assertNotIn("Access-Control-Allow-Origin", hdrs)
 
         env = {"BRIDGE_DISPATCH_TOKEN": TOKEN, "BRIDGE_CORS_ORIGINS": "*"}
         with patch.dict("os.environ", env, clear=True), self.assertRaises(ValueError):
@@ -1024,19 +1052,20 @@ class TestLanCors(BridgeCase):
 
     def test_mcp_port_never_emits_cors_headers(self):
         db = self.make_db()
-        code, hdrs, _ = self._dispatch_http(
-            db, "OPTIONS", "/mcp", [("Origin", "t3code://app")], mcp=True
-        )
-        self.assertEqual(code, 405)
-        self.assertNotIn("Access-Control-Allow-Origin", hdrs)
-
         ping = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode()
-        code, hdrs, raw = self._dispatch_http(
-            db, "POST", "/mcp", [("Origin", "t3code://app")], body=ping, mcp=True
-        )
-        self.assertEqual(code, 200)
-        self.assertEqual(json.loads(raw.decode())["result"], {})
-        self.assertNotIn("Access-Control-Allow-Origin", hdrs)
+        for hdr_list in ([("Origin", "t3code://app")], []):
+            code, hdrs, _ = self._dispatch_http(
+                db, "OPTIONS", "/mcp", hdr_list, mcp=True
+            )
+            self.assertEqual(code, 405)
+            self.assertNotIn("Access-Control-Allow-Origin", hdrs)
+
+            code, hdrs, raw = self._dispatch_http(
+                db, "POST", "/mcp", hdr_list, body=ping, mcp=True
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(json.loads(raw.decode())["result"], {})
+            self.assertNotIn("Access-Control-Allow-Origin", hdrs)
 
 
 if __name__ == "__main__":

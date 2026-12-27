@@ -48,6 +48,8 @@ class Handler(BaseHTTPRequestHandler):
         if headers is None:
             return None
         origins = headers.get_all("Origin", [])
+        if not origins:
+            return "t3code://app"
         if len(origins) == 1 and self.server.db.config.allows_cors_origin(origins[0]):
             return origins[0]
         return None
