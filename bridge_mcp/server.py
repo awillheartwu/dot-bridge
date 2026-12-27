@@ -130,6 +130,12 @@ class Handler(BaseHTTPRequestHandler):
             return 204, None
         if not lan_api.authorized(self.headers, db.config):
             return 401, {"error": "unauthorized"}
+        if (
+            self.command == "POST"
+            and lan_api.ACTION.fullmatch(urlsplit(self.path).path)
+            and self._cors_origin() is None
+        ):
+            return 403, {"error": "forbidden"}
         return lan_api.handle(db, self.command, self.path, self.read_json)
 
     def process(self):

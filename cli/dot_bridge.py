@@ -66,6 +66,16 @@ def run(args, token):
     if not re.fullmatch(r"task-[a-f0-9]{32}", args.task_id):
         raise ValueError
     path = "tasks/" + args.task_id
+    if args.command == "reply":
+        return request(url, token, path + "/reply", {
+            "source": args.source,
+            "reply": sys.stdin.read() if args.stdin else args.reply,
+            "idempotency_key": args.idempotency_key if args.idempotency_key is not None else secrets.token_hex(16),
+        })
+    if args.command == "cancel":
+        data = {k: v for k, v in vars(args).items()
+                if k in ("reason", "idempotency_key") and v is not None}
+        return request(url, token, path + "/cancel", data)
     if args.command != "wait":
         task = request(url, token, path)
         return task["result"] if args.command == "result" else task
@@ -74,7 +84,12 @@ def run(args, token):
     deadline = time.monotonic() + args.timeout
     while (remaining := deadline - time.monotonic()) > 0:
         task = request(url, token, path, timeout=min(15, remaining))
-        if task["result"] is not None:
+        if task["status"] in ("needs_input", "superseded", "cancelled"):
+            return {key: task.get(key) for key in (
+                "task_id", "status", "needs_input_at", "superseded_by_task_id",
+                "cancel_reason", "completed_at", "result",
+            )}
+        if task["status"] in ("completed", "failed") and task["result"] is not None:
             return task["result"]
         time.sleep(min(args.interval, max(0, deadline - time.monotonic())))
     raise SystemExit("Timed out waiting for task")
@@ -98,6 +113,17 @@ def main():
     listing.add_argument("--limit", type=int, default=20)
     listing.add_argument("--offset", type=int, default=0)
     listing.add_argument("--status")
+    reply = commands.add_parser("reply")
+    reply.add_argument("task_id")
+    reply.add_argument("--source", default="t3")
+    reply.add_argument("--idempotency-key")
+    text = reply.add_mutually_exclusive_group(required=True)
+    text.add_argument("--stdin", action="store_true")
+    text.add_argument("--reply")
+    cancel = commands.add_parser("cancel")
+    cancel.add_argument("task_id")
+    cancel.add_argument("--reason")
+    cancel.add_argument("--idempotency-key")
     wait = commands.add_parser("wait")
     wait.add_argument("task_id")
     wait.add_argument("--timeout", type=int, default=300)

@@ -1,5 +1,7 @@
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import hmac
+import io
 import json
 import sqlite3
 import tempfile
@@ -15,6 +17,7 @@ from unittest.mock import patch
 from bridge_mcp import lan_api, mcp_handler, server, signing, webhook
 from bridge_mcp.config import Config
 from bridge_mcp.db import Database, utc
+from cli import dot_bridge as cli
 
 
 TOKEN = "a" * 64
@@ -509,6 +512,10 @@ class TestMigrationAndClaimLease(BridgeCase):
             )
         names = {column["name"] for column in columns_before}
         self.assertTrue({"lease_until", "claim_token"} <= names)
+        for field in ("needs_input_at", "parent_task_id", "superseded_by_task_id",
+                      "cancel_reason", "action_payload"):
+            self.assertIsNone(row_before[field])
+        self.assertIsNone(first.detail(task_id)["result_summary"])
         self.assertEqual(row_before["body"], body)
         self.assertEqual(row_before["status"], "queued")
 
@@ -900,7 +907,7 @@ class TestWebhook(BridgeCase):
         self.assertIsNone(final_delivery["next_at"])
 
 
-class TestLanCors(BridgeCase):
+class HttpCase(BridgeCase):
     def _dispatch_http(self, db, method, path, headers=None, body=b"", mcp=False):
         import io
 
@@ -933,6 +940,350 @@ class TestLanCors(BridgeCase):
         h.process()
         return status_out["code"], sent_headers, h.wfile.getvalue()
 
+class TestInputCli(unittest.TestCase):
+    task_id = "task-" + "1" * 32
+
+    def invoke(self, args, response=None):
+        with (
+            patch.dict(cli.os.environ, DOT_BRIDGE_URL="https://bridge.example", DOT_BRIDGE_TOKEN=TOKEN),
+            patch.object(cli.sys, "argv", ["dot-bridge", *args]),
+            patch.object(cli.sys, "stdin", io.StringIO("from stdin")),
+            patch.object(cli.sys, "stdout", io.StringIO()) as output,
+            patch.object(cli.sys, "stderr", io.StringIO()),
+            patch.object(cli, "request", side_effect=[response]) as request,
+        ):
+            cli.main()
+            return request.call_args.args[2:], json.loads(output.getvalue())
+
+    def test_actions(self):
+        path = "tasks/" + self.task_id
+        (route, data), _ = self.invoke(["reply", self.task_id, "--stdin"])
+        self.assertEqual(route, path + "/reply")
+        self.assertEqual(data["source"], "t3")
+        self.assertEqual(data["reply"], "from stdin")
+        self.assertRegex(data["idempotency_key"], r"^[0-9a-f]{32}$")
+        args, _ = self.invoke(["reply", self.task_id, "--reply", "yes", "--source", "manual",
+                               "--idempotency-key", "key"])
+        self.assertEqual(args, (route, dict(reply="yes", source="manual", idempotency_key="key")))
+        for options, expected in (([], {}), (["--reason", "done", "--idempotency-key", "key"],
+                                              dict(reason="done", idempotency_key="key"))):
+            args, _ = self.invoke(["cancel", self.task_id, *options])
+            self.assertEqual(args, (path + "/cancel", expected))
+        for args in (["reply", self.task_id], ["reply", self.task_id, "--reply", "x", "--stdin"],
+                     ["reply", "invalid", "--stdin"], ["cancel", "invalid"]):
+            with self.assertRaises(SystemExit):
+                self.invoke(args)
+
+    def test_wait(self):
+        for status in ("completed", "failed", "needs_input", "superseded", "cancelled"):
+            final = status in ("completed", "failed")
+            result = dict(status=status if final else "needs_input", summary="summary")
+            task = dict(task_id=self.task_id, status=status, needs_input_at=utc(),
+                        completed_at=utc() if status != "needs_input" else None,
+                        superseded_by_task_id="task-" + "2"*32 if status == "superseded" else None,
+                        cancel_reason="done" if status == "cancelled" else None,
+                        result=result if status != "needs_input" else None)
+            _, output = self.invoke(["wait", self.task_id], task)
+            self.assertEqual(output, result if final else task)
+
+
+class TestInputActions(HttpCase):
+    def api(self, db, path, data=None, expected=200):
+        code, _, body = self._dispatch_http(
+            db, "GET" if data is None else "POST", "/api/tasks" + path,
+            [("Authorization", f"Bearer {TOKEN}")],
+            json.dumps(data).encode() if data is not None else b"",
+        )
+        self.assertEqual(code, expected)
+        return json.loads(body)
+
+    def waiting(self, db, key="initial", **kwargs):
+        task_id = new_task(db, key, **kwargs)
+        db.report(dict(task_id=task_id, status="needs_input", summary="Which?", details="A or B"))
+        return task_id
+
+    def test_reply_metadata_delivery_and_replay(self):
+        db = self.make_db()
+        db.subscribe(make_subscription("sub_" + "1" * 32), 60_000)
+        task_id = self.waiting(db, context={"item": 2}, reply_hint="hint")
+        item, = self.api(db, "")["tasks"]
+        self.assertTrue(item["needs_input_at"].endswith("Z"))
+        self.assertEqual(item["result_summary"], "Which?")
+        extra = {"needs_input_at", "result_summary", "parent_task_id",
+                 "superseded_by_task_id", "cancel_reason"}
+        pending, = db.pending_tasks(include_needs_input=True)["tasks"]
+        self.assertEqual(set(pending), {"task_id", "source", "title", "status", "created_at",
+                                       "read_at", "completed_at", "lease_until", "delivery_status"})
+        self.assertEqual(set(item), set(pending) | extra)
+        self.assertEqual(self.api(db, "/" + task_id), dict(item, delivery=db.detail(task_id)["delivery"],
+                                                          result=db.detail(task_id)["result"]))
+        with patch("bridge_mcp.db.utc", return_value="2031-01-01T00:00:00Z"):
+            db.report(dict(task_id=task_id, status="needs_input", summary="Which now?", details="A or B"))
+        self.assertEqual(db.detail(task_id)["needs_input_at"], item["needs_input_at"])
+        path = f"/{task_id}/reply"
+        payload = dict(idempotency_key="next", reply="Choose B")
+        other = self.waiting(db, "occupied")
+        for key in ("occupied", "initial"):
+            self.assertEqual(self.api(db, path, dict(payload, idempotency_key=key), 409),
+                             {"error": "conflict", "status": "needs_input"})
+        created = self.api(db, path, payload, 201)
+        child = created["superseded_by_task_id"]
+        self.assertEqual(created, dict(task_id=task_id, status="superseded",
+            superseded_by_task_id=child, followup_task=dict(task_id=child, status="queued",
+                                                          delivery_status="pending")))
+        self.assertEqual(db.detail(task_id)["superseded_by_task_id"], child)
+        self.assertEqual(db.detail(child)["parent_task_id"], task_id)
+        self.assertEqual(self.api(db, path, dict(payload, source="t3")), created)
+        for changes in (dict(reply="A"), dict(source="manual"), dict(idempotency_key="new")):
+            self.assertEqual(self.api(db, path, dict(payload, **changes), 409),
+                             {"error": "conflict", "status": "superseded"})
+        self.api(db, f"/{other}/reply", payload, 409)
+        for action, body in (("reply", payload), ("cancel", {})):
+            self.assertEqual(self.api(db, f"/{child}/{action}", body, 409)["status"], "queued")
+        task = db.read_task(child)
+        self.assertEqual(task["context"], {"item": 2})
+        self.assertEqual(task["reply_hint"], "hint")
+        self.assertEqual(task["title"], "Task initial")
+        for part in ("Complete this task", "Which now?", "A or B", "Choose B"):
+            self.assertIn(part, task["instructions"])
+        self.assertEqual(self.api(db, path, payload)["followup_task"],
+                         dict(task_id=child, status="acknowledged", delivery_status="cancelled"))
+        self.assertEqual(len(db.tasks(10)), 3)
+
+    def test_reply_context_budget_and_multiround_history(self):
+        db = self.make_db(max_instructions=192)
+        parent = self.waiting(db, instructions="目标" + "🌕" * 46)
+        path = f"/{parent}/reply"
+        before = db.detail(parent)
+        for reply in ("答" * 50, "答" * 70):
+            self.api(db, path, dict(idempotency_key="first", reply=reply), 400)
+            self.assertEqual(db.detail(parent), before)
+            self.assertEqual(len(db.tasks(10)), 1)
+
+        first = self.api(db, path, dict(idempotency_key="first", reply="上轮回答"), 201)
+        child = first["superseded_by_task_id"]
+        db.report(dict(task_id=child, status="needs_input", summary="下一步？" * 30))
+        second = self.api(db, f"/{child}/reply", dict(idempotency_key="second", reply="本轮回答"), 201)
+        text = db.read_task(second["superseded_by_task_id"])["instructions"]
+        self.assertLessEqual(len(text.encode()), 192)
+        self.assertNotIn("�", text)
+        for part in ("目标", "\n[truncated]\n", "上轮回答", "Previous question:", "下一"):
+            self.assertIn(part, text)
+        self.assertTrue(text.endswith("User reply:\n本轮回答"))
+
+        db.report(dict(task_id=second["superseded_by_task_id"], status="needs_input", summary="第三问？" * 20))
+        third = self.api(db, f"/{second['superseded_by_task_id']}/reply",
+                         dict(idempotency_key="third", reply="第三轮答"), 201)
+        third_text = db.read_task(third["superseded_by_task_id"])["instructions"]
+        self.assertLessEqual(len(third_text.encode()), 192)
+        self.assertNotIn("\ufffd", third_text)
+        self.assertEqual(third_text.count("Original instructions:\n"), 1)
+        self.assertTrue(third_text.startswith("Original instructions:\n目标"))
+        self.assertIn("本轮回答", third_text)
+        self.assertTrue(third_text.endswith("User reply:\n第三轮答"))
+
+    def test_prune_preserves_replay_until_parent_removed(self):
+        db = self.make_db(max_tasks=2)
+        db.subscribe(make_subscription("sub_" + "3" * 32), 60_000)
+        parent = new_task(db, "parent")
+        event = db.claim()
+        db.report(dict(task_id=parent, status="needs_input", summary="Which?"))
+        path = f"/{parent}/reply"
+        payload = dict(idempotency_key="next", reply="yes")
+        child = self.api(db, path, payload, 201)["superseded_by_task_id"]
+        db.report(dict(task_id=child, status="completed", summary="done"))
+        with db.connect(True) as conn:
+            self.assertFalse(db.prune(conn, 1))
+        self.assertEqual(self.api(db, path, payload)["followup_task"], dict(
+            task_id=child, status="completed", delivery_status="cancelled"
+        ))
+        db.finish(event, "received", 200)
+        with db.connect(True) as conn:
+            self.assertTrue(db.prune(conn, 0))
+        self.assertEqual(db.tasks(10), [])
+
+        # Shrinking max_tasks and hitting 503 on create must roll back partial pruning.
+        db2 = self.make_db(max_tasks=2)
+        t1 = new_task(db2, "keep-active")
+        t2 = new_task(db2, "done-old")
+        shrunk = self.make_db(max_tasks=1)
+        shrunk.report(dict(task_id=t2, status="completed", summary="ok"))
+        code, body = lan_api.create(shrunk, dict(
+            source="t3", idempotency_key="third-over", title="T3", instructions="run"
+        ))
+        self.assertEqual((code, body), (503, {"error": "task capacity reached"}))
+        self.assertEqual({r["task_id"] for r in shrunk.tasks(10)}, {t1, t2})
+
+    def test_summary_preserves_embedded_nul(self):
+        db = self.make_db()
+        task_id = new_task(db, "nul")
+        summary = "before\x00之后"
+        db.report(dict(task_id=task_id, status="needs_input", summary=summary))
+        item, = self.api(db, "")["tasks"]
+        detail = self.api(db, "/" + task_id)
+        self.assertEqual(detail["result"]["summary"], summary)
+        for row in (item, detail):
+            self.assertEqual(row["result_summary"], summary)
+            self.assertNotIn("_result_json", row)
+        self.assertNotIn("result", item)
+
+    def test_concurrent_identical_replies_create_one_child(self):
+        db = self.make_db()
+        parent = self.waiting(db)
+        start = threading.Barrier(6)
+
+        def submit(_):
+            start.wait(timeout=5)
+            return lan_api.handle(db, "POST", f"/api/tasks/{parent}/reply",
+                                  lambda: dict(idempotency_key="same", reply="yes", source="t3"))
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            outcomes = list(pool.map(submit, range(6)))
+        self.assertCountEqual([code for code, _ in outcomes], [201] + [200] * 5)
+        children = {data["superseded_by_task_id"] for _, data in outcomes}
+        self.assertEqual(children, {db.detail(parent)["superseded_by_task_id"]})
+        self.assertEqual(len(db.tasks(10)), 2)
+
+    def test_reply_cancel_race_has_one_winner(self):
+        db = self.make_db()
+        task_id = self.waiting(db)
+        start = threading.Barrier(2)
+
+        def resolve(action, body):
+            start.wait(timeout=5)
+            return lan_api.handle(db, "POST", f"/api/tasks/{task_id}/{action}", lambda: body)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            reply = pool.submit(resolve, "reply", dict(reply="yes", idempotency_key="new"))
+            cancel = pool.submit(resolve, "cancel", {})
+            outcomes = [reply.result(), cancel.result()]
+        status = db.detail(task_id)["status"]
+        self.assertIn((409, {"error": "conflict", "status": status}), outcomes)
+        if status == "superseded":
+            self.assertEqual(reply.result()[0], 201)
+            self.assertEqual(len(db.tasks(10)), 2)
+        else:
+            self.assertEqual(status, "cancelled")
+            self.assertEqual(cancel.result()[0], 200)
+            self.assertEqual(len(db.tasks(10)), 1)
+
+    def test_capacity_depth_and_utf8(self):
+        db = self.make_db(max_tasks=1, max_instructions=128)
+        task_id = self.waiting(db, instructions="猫" * 42)
+        payload = dict(idempotency_key="next", reply="回答🌕")
+        self.assertEqual(self.api(db, f"/{task_id}/reply", payload, 503),
+                         {"error": "task capacity reached"})
+        self.assertEqual(db.detail(task_id)["status"], "needs_input")
+        db = self.make_db(max_tasks=2, max_instructions=128)
+        for depth in range(10):
+            payload["idempotency_key"] = str(depth)
+            result = self.api(db, f"/{task_id}/reply", payload, 201)
+            self.assertEqual(result["followup_task"]["delivery_status"], "no_subscription")
+            task_id = result["superseded_by_task_id"]
+            text = db.read_task(task_id)["instructions"]
+            self.assertLessEqual(len(text.encode()), 128)
+            self.assertNotIn("�", text)
+            for part in ("回答🌕", "Which?", "[truncated]"):
+                self.assertIn(part, text)
+            db.report(dict(task_id=task_id, status="needs_input", summary="Which?", details="问" * 300))
+        self.assertEqual(self.api(db, f"/{task_id}/reply", dict(payload, idempotency_key="limit"), 409),
+                         {"error": "conflict", "status": "needs_input"})
+
+    def test_cancel_and_validation(self):
+        db = self.make_db()
+        task_id = self.waiting(db)
+        reply = dict(idempotency_key="next", reply="answer")
+        for action, valid, invalid in (
+            ("reply", reply, [{}, dict(reply="x"), dict(reply, reply=" "),
+                              dict(reply, source="unknown"), dict(reply, reply="字" * 5462),
+                              dict(reply, idempotency_key=" "), dict(reply, idempotency_key="x"*257)]),
+            ("cancel", {}, [dict(reason=None), dict(reason="字"*342),
+                            dict(idempotency_key=3), dict(idempotency_key="a"*257)]),
+        ):
+            self.api(db, "/task-" + "0"*32 + "/" + action, valid, 404)
+            for data in invalid + [dict(valid, unknown=True), []]:
+                self.api(db, f"/{task_id}/{action}", data, 400)
+        path = f"/{task_id}/cancel"
+        payload = dict(idempotency_key="stop", reason="  done  ")
+        result = self.api(db, path, payload)
+        self.assertTrue(result["completed_at"].endswith("Z"))
+        self.assertEqual(result, dict(task_id=task_id, status="cancelled",
+            completed_at=db.detail(task_id)["completed_at"], cancel_reason="  done  "))
+        self.assertEqual(self.api(db, path, payload), result)
+        for data in ({}, dict(payload, reason="other"), dict(payload, idempotency_key="other")):
+            self.assertEqual(self.api(db, path, data, 409), {"error":"conflict", "status":"cancelled"})
+        self.api(db, f"/{task_id}/reply", reply, 409)
+        for key, data in (("empty", {}), ("blank", dict(reason=" ", idempotency_key=" "))):
+            path = "/" + self.waiting(db, key) + "/cancel"
+            self.assertIsNone(self.api(db, path, data)["cancel_reason"])
+            self.api(db, path, data, 409)
+
+    def test_finalized_tasks_reject_late_mcp_reports_and_prune(self):
+        db = self.make_db()
+        db.subscribe(make_subscription("sub_" + "2"*32), 60_000)
+        for action, data, code, status in (
+            ("reply", dict(idempotency_key="more", reply="yes"), 201, "superseded"),
+            ("cancel", {}, 200, "cancelled"),
+        ):
+            task_id = new_task(db, action)
+            token = db.read_task(task_id)["claim_token"]
+            old = dict(task_id=task_id, status="needs_input", summary="Question")
+            db.report(dict(old, claim_token=token))
+            with db.connect(True) as conn:
+                conn.execute("UPDATE outbox SET status='pending',next_at=? WHERE task_id=?", (utc(), task_id))
+            self.api(db, f"/{task_id}/{action}", data, code)
+            before = db.detail(task_id)
+            self.assertEqual(before["status"], status)
+            self.assertTrue(before["completed_at"].endswith("Z"))
+            self.assertEqual(before["result"], old)
+            self.assertEqual(before["delivery_status"], "cancelled")
+            self.assertIsNone(before["delivery"]["next_at"])
+            with db.connect() as conn:
+                self.assertEqual(tuple(conn.execute(
+                    "SELECT claim_token,lease_until FROM tasks WHERE task_id=?", (task_id,)
+                ).fetchone()), (None, None))
+            for report in ("needs_input", "completed", "failed"):
+                for extra in ({}, {"claim_token": token}):
+                    args = dict(old, status=report, **extra)
+                    with self.assertRaisesRegex(ValueError, "Result already finalized"):
+                        db.report(args)
+                    req = dict(jsonrpc="2.0", id=1, method="tools/call",
+                               params=dict(name="report_task_result", arguments=args))
+                    with self.assertLogs(mcp_handler.LOG, level="WARNING"):
+                        _, headers, body = self._dispatch_http(
+                            db, "POST", "/mcp", body=json.dumps(req).encode(), mcp=True)
+                    self.assertEqual(json.loads(body)["error"]["code"], -32602)
+                    self.assertNotIn("Access-Control-Allow-Origin", headers)
+            self.assertEqual(db.detail(task_id), before)
+        with db.connect(True) as conn:
+            self.assertTrue(db.prune(conn, 1))
+            self.assertEqual(conn.execute("SELECT count(*) FROM task_results").fetchone()[0], 0)
+        self.assertEqual([r["status"] for r in db.tasks(10)], ["queued"])
+
+    def test_action_cors_and_auth(self):
+        db = self.make_db()
+        for action in ("reply", "cancel"):
+            for i, origin in enumerate((None, "http://localhost:3000")):
+                key = action + str(i)
+                task_id = self.waiting(db, key)
+                path = f"/api/tasks/{task_id}/{action}"
+                body = json.dumps(dict(reply="ok", idempotency_key=key+"-child")
+                                  if action == "reply" else {}).encode()
+                auth = [("Authorization", f"Bearer {TOKEN}")]
+                self.assertEqual(self._dispatch_http(db, "POST", path, body=body)[0], 401)
+                for method in ("OPTIONS", "POST"):
+                    bad = [("Origin", "https://evil.example")]
+                    code, headers, _ = self._dispatch_http(db, method, path, auth + bad, body)
+                    self.assertEqual(code, 403)
+                    self.assertNotIn("Access-Control-Allow-Origin", headers)
+                    allowed = [("Origin", origin)] if origin else []
+                    code, headers, _ = self._dispatch_http(
+                        db, method, path, allowed + (auth if method == "POST" else []), body)
+                    self.assertEqual(code, 204 if method == "OPTIONS" else 201 if action == "reply" else 200)
+                    self.assertEqual(headers["Access-Control-Allow-Origin"], origin or "t3code://app")
+
+
+class TestLanCors(HttpCase):
     def test_lan_api_cors_allowlist_preflight_and_get(self):
         db = self.make_db()
         for origin in (

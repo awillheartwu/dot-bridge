@@ -4,7 +4,9 @@ from urllib.parse import parse_qs, urlsplit
 
 from . import __version__
 
-TASK_PATTERN = r"^task-[a-f0-9]{32}$"
+TASK_ID = r"task-[a-f0-9]{32}"
+TASK_PATTERN = rf"^{TASK_ID}$"
+ACTION = re.compile(rf"/api/tasks/({TASK_ID})/(reply|cancel)")
 SOURCES = ("manual", "t3", "codex", "antigravity", "claude", "other")
 
 
@@ -51,6 +53,26 @@ def handle(db, method, path, read):
     route, query = parts.path, parts.query
     if method == "POST" and route == "/api/tasks":
         return create(db, read())
+    if method == "POST" and (match := ACTION.fullmatch(route)):
+        task_id, action = match.groups()
+        body = read()
+        if not isinstance(body, dict):
+            raise ValueError
+        body = body.copy()
+        if action == "reply":
+            if body.keys() - {"idempotency_key", "reply", "source"}:
+                raise ValueError
+            string(body.get("idempotency_key"), 256)
+            string(body.get("reply"), 16384)
+            if body.setdefault("source", "t3") not in SOURCES:
+                raise ValueError
+        else:
+            if body.keys() - {"idempotency_key", "reason"}:
+                raise ValueError
+            for field, size in (("idempotency_key", 256), ("reason", 1024)):
+                value = string(body.get(field, ""), size, False)
+                body[field] = value if value.strip() else None
+        return db.resolve_input(task_id, action, body)
     if method == "GET":
         if route == "/api/status":
             return 200, dict(version=__version__, **db.stats())
