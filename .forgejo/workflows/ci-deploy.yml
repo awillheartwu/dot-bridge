@@ -66,12 +66,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          tar -cf - tests | docker run --rm -i --network none "$CI_IMAGE" python -c "
+          tar -cf - tests cli | docker run --rm -i --network none "$CI_IMAGE" python -c "
           import io, sys, tarfile, tempfile, unittest
           sys.path.insert(0, '/app')
           with tempfile.TemporaryDirectory() as td:
               with tarfile.open(fileobj=io.BytesIO(sys.stdin.buffer.read()), mode='r:') as tf:
                   tf.extractall(td, filter='data')
+              sys.path.insert(1, td)
               suite = unittest.defaultTestLoader.discover(td + '/tests')
               assert suite.countTestCases() > 0, 'No tests discovered'
               res = unittest.TextTestRunner(verbosity=1).run(suite)
@@ -131,12 +132,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          tar -cf - tests | docker run --rm -i --network none "$BRIDGE_IMAGE" python -c "
+          tar -cf - tests cli | docker run --rm -i --network none "$BRIDGE_IMAGE" python -c "
           import io, sys, tarfile, tempfile, unittest
           sys.path.insert(0, '/app')
           with tempfile.TemporaryDirectory() as td:
               with tarfile.open(fileobj=io.BytesIO(sys.stdin.buffer.read()), mode='r:') as tf:
                   tf.extractall(td, filter='data')
+              sys.path.insert(1, td)
               suite = unittest.defaultTestLoader.discover(td + '/tests')
               assert suite.countTestCases() > 0, 'No tests discovered'
               res = unittest.TextTestRunner(verbosity=1).run(suite)
