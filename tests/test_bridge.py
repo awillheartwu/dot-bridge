@@ -897,5 +897,147 @@ class TestWebhook(BridgeCase):
         self.assertIsNone(final_delivery["next_at"])
 
 
+class TestLanCors(BridgeCase):
+    def _dispatch_http(self, db, method, path, headers=None, body=b"", mcp=False):
+        import io
+
+        h = server.Handler.__new__(server.Handler)
+        h.server = SimpleNamespace(
+            db=db, worker=SimpleNamespace(is_alive=lambda: True), mcp=mcp
+        )
+        h.command = method
+        h.path = path
+        h.request_version = "HTTP/1.1"
+        h.headers = Message()
+        for k, v in headers or []:
+            h.headers.add_header(k, v)
+        if body:
+            h.headers.add_header("Content-Length", str(len(body)))
+        h.rfile = io.BytesIO(body)
+        h.wfile = io.BytesIO()
+        status_out = {}
+        sent_headers = {}
+
+        def fake_send_response(code, _msg=None):
+            status_out["code"] = code
+
+        def fake_send_header(key, value):
+            sent_headers[key] = value
+
+        h.send_response = fake_send_response
+        h.send_header = fake_send_header
+        h.end_headers = lambda: None
+        h.process()
+        return status_out["code"], sent_headers, h.wfile.getvalue()
+
+    def test_lan_api_cors_allowlist_preflight_and_get(self):
+        db = self.make_db()
+        for origin in (
+            "t3code://app",
+            "http://127.0.0.1:5733",
+            "http://localhost:3000",
+            "https://localhost",
+        ):
+            with self.subTest(origin=origin):
+                code, hdrs, raw = self._dispatch_http(
+                    db, "OPTIONS", "/api/tasks?limit=10", [("Origin", origin)]
+                )
+                self.assertEqual(code, 204)
+                self.assertEqual(raw, b"")
+                self.assertEqual(hdrs.get("Access-Control-Allow-Origin"), origin)
+                self.assertEqual(hdrs.get("Vary"), "Origin")
+                self.assertEqual(
+                    hdrs.get("Access-Control-Allow-Methods"), "GET, POST, OPTIONS"
+                )
+                self.assertEqual(
+                    hdrs.get("Access-Control-Allow-Headers"),
+                    "Authorization, Content-Type",
+                )
+                self.assertEqual(hdrs.get("Access-Control-Max-Age"), "600")
+
+        code, hdrs, raw = self._dispatch_http(
+            db,
+            "GET",
+            "/api/status",
+            [("Origin", "t3code://app"), ("Authorization", f"Bearer {TOKEN}")],
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(hdrs.get("Access-Control-Allow-Origin"), "t3code://app")
+        self.assertEqual(json.loads(raw.decode())["version"], "0.1.0")
+
+        code, hdrs, _ = self._dispatch_http(
+            db, "GET", "/api/status", [("Origin", "t3code://app")]
+        )
+        self.assertEqual(code, 401)
+        self.assertEqual(hdrs.get("Access-Control-Allow-Origin"), "t3code://app")
+
+    def test_lan_api_cors_rejects_disallowed_origins_and_env_config(self):
+        db = self.make_db(cors_origins=frozenset({"https://dashboard.example:8443"}))
+        for bad_headers in (
+            [],
+            [("Origin", "https://evil.example")],
+            [("Origin", "http://127.0.0.1.evil.example")],
+            [("Origin", "t3code://app/extra")],
+            [("Origin", "*")],
+            [("Origin", "t3code://app"), ("Origin", "t3code://app")],
+        ):
+            with self.subTest(headers=bad_headers):
+                code, hdrs, _ = self._dispatch_http(
+                    db, "OPTIONS", "/api/status", bad_headers
+                )
+                self.assertEqual(code, 403)
+                self.assertNotIn("Access-Control-Allow-Origin", hdrs)
+
+                code, hdrs, _ = self._dispatch_http(
+                    db,
+                    "GET",
+                    "/api/status",
+                    bad_headers + [("Authorization", f"Bearer {TOKEN}")],
+                )
+                self.assertEqual(code, 200)
+                self.assertNotIn("Access-Control-Allow-Origin", hdrs)
+
+        code, hdrs, _ = self._dispatch_http(
+            db, "OPTIONS", "/api/status", [("Origin", "https://dashboard.example:8443")]
+        )
+        self.assertEqual(code, 204)
+        self.assertEqual(
+            hdrs.get("Access-Control-Allow-Origin"), "https://dashboard.example:8443"
+        )
+
+        code, hdrs, _ = self._dispatch_http(
+            db, "OPTIONS", "/healthz", [("Origin", "t3code://app")]
+        )
+        self.assertEqual(code, 404)
+        self.assertNotIn("Access-Control-Allow-Origin", hdrs)
+
+        env = {"BRIDGE_DISPATCH_TOKEN": TOKEN, "BRIDGE_CORS_ORIGINS": "*"}
+        with patch.dict("os.environ", env, clear=True), self.assertRaises(ValueError):
+            Config.load()
+        env["BRIDGE_CORS_ORIGINS"] = "https://bad.example/path"
+        with patch.dict("os.environ", env, clear=True), self.assertRaises(ValueError):
+            Config.load()
+        env["BRIDGE_CORS_ORIGINS"] = "https://dashboard.example:8443"
+        with patch.dict("os.environ", env, clear=True):
+            loaded = Config.load()
+        self.assertEqual(loaded.cors_origins, frozenset({"https://dashboard.example:8443"}))
+
+    def test_mcp_port_never_emits_cors_headers(self):
+        db = self.make_db()
+        code, hdrs, _ = self._dispatch_http(
+            db, "OPTIONS", "/mcp", [("Origin", "t3code://app")], mcp=True
+        )
+        self.assertEqual(code, 405)
+        self.assertNotIn("Access-Control-Allow-Origin", hdrs)
+
+        ping = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode()
+        code, hdrs, raw = self._dispatch_http(
+            db, "POST", "/mcp", [("Origin", "t3code://app")], body=ping, mcp=True
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(raw.decode())["result"], {})
+        self.assertNotIn("Access-Control-Allow-Origin", hdrs)
+
+
 if __name__ == "__main__":
     unittest.main()

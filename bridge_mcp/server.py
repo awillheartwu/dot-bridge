@@ -5,6 +5,7 @@ import signal
 import sqlite3
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
 
 from . import lan_api, mcp_handler, webhook
 from .config import Config
@@ -35,14 +36,42 @@ class Handler(BaseHTTPRequestHandler):
     def send_error(self, code, *args):
         self.respond(code, {"error": "HTTP error"})
 
+    def _is_lan_api(self):
+        return not self.server.mcp and urlsplit(getattr(self, "path", "")).path.startswith(
+            "/api/"
+        )
+
+    def _cors_origin(self):
+        if not self._is_lan_api():
+            return None
+        headers = getattr(self, "headers", None)
+        if headers is None:
+            return None
+        origins = headers.get_all("Origin", [])
+        if len(origins) == 1 and self.server.db.config.allows_cors_origin(origins[0]):
+            return origins[0]
+        return None
+
     def respond(self, code, data):
-        body = json.dumps(data, allow_nan=False).encode() if data is not None else b""
+        body = (
+            json.dumps(data, allow_nan=False).encode()
+            if data is not None and code != 204
+            else b""
+        )
         self.send_response(code)
-        self.send_header("Content-Type", "application/json")
+        if code != 204:
+            self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        origin = self._cors_origin()
+        if origin is not None:
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+            self.send_header("Access-Control-Max-Age", "600")
         self.end_headers()
-        if self.command != "HEAD":
+        if self.command != "HEAD" and code != 204 and body:
             self.wfile.write(body)
 
     def read_json(self):
@@ -88,8 +117,12 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/readyz":
                 ok = self.server.worker.is_alive() and bool(db.config.hosts)
                 return (200 if ok else 503), dict(ok=ok, **db.stats(ready=True))
-        if not self.path.startswith("/api/"):
+        if not self._is_lan_api():
             return 404, {}
+        if self.command == "OPTIONS":
+            if self._cors_origin() is None:
+                return 403, {"error": "forbidden"}
+            return 204, None
         if not lan_api.authorized(self.headers, db.config):
             return 401, {"error": "unauthorized"}
         return lan_api.handle(db, self.command, self.path, self.read_json)
@@ -106,7 +139,7 @@ class Handler(BaseHTTPRequestHandler):
         except sqlite3.Error:
             self.respond(503, {"ok": False})
 
-    do_POST = do_GET = process
+    do_OPTIONS = do_POST = do_GET = process
 
 
 def main():

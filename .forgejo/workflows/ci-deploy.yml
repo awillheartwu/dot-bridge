@@ -152,6 +152,7 @@ jobs:
           LAN_API_PORT: ${{ vars.LAN_API_PORT }}
           LAN_API_BIND_IP: ${{ vars.LAN_API_BIND_IP }}
           TASK_LEASE_SECONDS: ${{ vars.TASK_LEASE_SECONDS }}
+          BRIDGE_CORS_ORIGINS: ${{ vars.BRIDGE_CORS_ORIGINS }}
           ALLOWED_CALLBACK_HOSTS: ${{ vars.ALLOWED_CALLBACK_HOSTS }}
           ALLOW_PRIVATE_CALLBACK_IPS: ${{ vars.ALLOW_PRIVATE_CALLBACK_IPS }}
           LOG_LEVEL: ${{ vars.LOG_LEVEL }}
@@ -180,6 +181,7 @@ jobs:
             [ -n "${LAN_API_PORT:-}" ] && printf 'LAN_API_PORT=%s\n' "$LAN_API_PORT"
             [ -n "${LAN_API_BIND_IP:-}" ] && printf 'LAN_API_BIND_IP=%s\n' "$LAN_API_BIND_IP"
             [ -n "${TASK_LEASE_SECONDS:-}" ] && printf 'TASK_LEASE_SECONDS=%s\n' "$TASK_LEASE_SECONDS"
+            [ -n "${BRIDGE_CORS_ORIGINS:-}" ] && printf 'BRIDGE_CORS_ORIGINS=%s\n' "$BRIDGE_CORS_ORIGINS"
             [ -n "${ALLOWED_CALLBACK_HOSTS:-}" ] && printf 'ALLOWED_CALLBACK_HOSTS=%s\n' "$ALLOWED_CALLBACK_HOSTS"
             [ -n "${ALLOW_PRIVATE_CALLBACK_IPS:-}" ] && printf 'ALLOW_PRIVATE_CALLBACK_IPS=%s\n' "$ALLOW_PRIVATE_CALLBACK_IPS"
             [ -n "${LOG_LEVEL:-}" ] && printf 'LOG_LEVEL=%s\n' "$LOG_LEVEL"
