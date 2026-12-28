@@ -1316,7 +1316,7 @@ class TestLanCors(HttpCase):
         )
         self.assertEqual(code, 200)
         self.assertEqual(hdrs.get("Access-Control-Allow-Origin"), "t3code://app")
-        self.assertEqual(json.loads(raw.decode())["version"], "0.1.0")
+        self.assertEqual(json.loads(raw.decode())["version"], "0.2.0")
 
         code, hdrs, _ = self._dispatch_http(
             db, "GET", "/api/status", [("Origin", "t3code://app")]
@@ -1343,7 +1343,7 @@ class TestLanCors(HttpCase):
         )
         self.assertEqual(code, 200)
         self.assertEqual(hdrs.get("Access-Control-Allow-Origin"), "t3code://app")
-        self.assertEqual(json.loads(raw.decode())["version"], "0.1.0")
+        self.assertEqual(json.loads(raw.decode())["version"], "0.2.0")
 
         code, hdrs, _ = self._dispatch_http(db, "GET", "/api/status", [])
         self.assertEqual(code, 401)

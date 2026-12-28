@@ -58,7 +58,7 @@ Always-on Host / NAS (Docker Compose)
 
 ## Status & Docs
 
-**Active (`v0.1.0`)** — end-to-end verified on NAS Docker Compose + live ChatGPT Dot MCP Events wake-up and structured result return.
+**Active (`v0.2.0`)** — end-to-end verified on NAS Docker Compose + live ChatGPT Dot MCP Events wake-up and structured result return.
 
 - [Project Profile](docs/project-profile.md)
 - [Implementation Plan](docs/PLAN.md)
