@@ -909,8 +909,6 @@ class TestWebhook(BridgeCase):
 
 class HttpCase(BridgeCase):
     def _dispatch_http(self, db, method, path, headers=None, body=b"", mcp=False):
-        import io
-
         h = server.Handler.__new__(server.Handler)
         h.server = SimpleNamespace(
             db=db, worker=SimpleNamespace(is_alive=lambda: True), mcp=mcp

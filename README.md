@@ -21,7 +21,7 @@ Workstation (Mac / Linux / Windows)
 Always-on Host / NAS (Docker Compose)
   ├─ bridge-mcp (Python 3.12 stdlib + SQLite WAL, non-root, read-only rootfs)
   │    ├─ MCP Streamable HTTP (/mcp): server/discover, initialize, tools, events/*
-  │    ├─ LAN Dispatch API (/api/*, /healthz, /readyz): create task, query status/result
+  │    ├─ LAN Dispatch API (/api/*, /healthz, /readyz): create, query, reply/cancel needs_input
   │    └─ Signed Webhook Sender ──(HMAC-SHA256)──▶ connectors.api.openai.com
   │                                                      │
   └─ tunnel-client (ghcr.io/openai/tunnel-client)        ▼
@@ -47,6 +47,9 @@ Always-on Host / NAS (Docker Compose)
    python3 cli/dot_bridge.py status
    python3 cli/dot_bridge.py send --title "Smoke test" --instructions "Read this task and reply via report_task_result."
    python3 cli/dot_bridge.py wait <returned_task_id>
+   # If Dot requests clarification (needs_input), reply to spawn a follow-up or cancel:
+   python3 cli/dot_bridge.py reply <task_id> --reply "Proceed with option B."
+   python3 cli/dot_bridge.py cancel <task_id> --reason "No longer needed"
    ```
 5. **Run unit tests locally** (Python 3.12+):
    ```bash
@@ -66,6 +69,7 @@ Always-on Host / NAS (Docker Compose)
 
 - **Zero secrets in Git**: All runtime credentials (`OPENAI_TUNNEL_ID`, `OPENAI_TUNNEL_API_KEY`, `BRIDGE_DISPATCH_TOKEN`) live outside Git in `.env` or CI secrets.
 - **Strict callback host allowlist**: Outbound webhook delivery only permits explicitly approved HTTPS hosts (default: `connectors.api.openai.com`), blocks redirects and private/reserved IPs by default, and pins TLS SNI to the validated host.
+- **Strict LAN CORS allowlist**: LAN `/api/*` permits only explicitly trusted local origins (`t3code://app`, `localhost`/`127.0.0.1`, and optional `BRIDGE_CORS_ORIGINS`), never emits `*`, rejects disallowed origins on `OPTIONS` and `reply`/`cancel` writes, and keeps `/mcp`, `/healthz`, and `/readyz` free of CORS headers.
 - **No arbitrary shell execution**: The bridge stores bounded task payloads and structured results only; it never exposes arbitrary command execution or unrestricted filesystem access.
 - **Event payload minimization**: Webhook events carry only `queue_id`, `task_id`, `kind`, and self-reported `source` metadata (never verified identity or raw instructions); Dot retrieves full task details over the authenticated MCP tool channel.
 

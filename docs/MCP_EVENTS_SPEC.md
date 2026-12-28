@@ -170,24 +170,32 @@
        ]
      }
      ```
-   - `claim_token` 可选，兼容旧客户端。非终态写入只要提供 `claim_token` 均与当前持有令牌恒定时间校验，不符拒绝；写入 `needs_input` 时清空租约并保留令牌供持有者继续完成，终态（`completed` / `failed`）清除租约与令牌，令牌不保存到结果。终态仅接受相同结果的幂等重放。
+   - `claim_token` 可选，兼容旧客户端。非终态写入只要提供 `claim_token` 均与当前持有令牌恒定时间校验，不符拒绝；写入 `needs_input` 时清空租约、记录首次 `needs_input_at` 并保留令牌供持有者继续完成；终态（`completed` / `failed` / `superseded` / `cancelled`）清除租约与令牌，令牌不保存到结果。`completed` / `failed` 终态仅接受相同结果的幂等重放，`superseded` / `cancelled` 终态拒绝一切迟到上报。
    - 行为：校验 `task_id` 存在，写入 `task_results` 表并更新任务状态与 `completed_at`，返回 `{ "ok": true, "task_id": "...", "status": "..." }`。
 
 3. **`list_pending_tasks`**（`readOnlyHint: true, openWorldHint: false`）
    - 可选参数示例（均为默认值）`{"limit":10,"offset":0,"include_needs_input":false,"include_leased":false}`。limit 为 1–50，offset 为非负整数，两开关仅接受布尔值。
    - 返回 `{"tasks":[...],"has_more":false,"needs_input_count":0}`。任务元数据含 `lease_until`，不含令牌。计数覆盖整个队列。
-   - 按 `t.rowid ASC` 最旧优先，默认仅列可领取任务。开关分别纳入等待输入和有效租约的任务。始终排除 `completed` 与 `failed`。批量领取后从 offset 0 继续查询，避免队列缩短导致跳项。
+   - 按 `t.rowid ASC` 最旧优先，默认仅列可领取任务。开关分别纳入等待输入和有效租约的任务。始终排除终态（`completed`、`failed`、`superseded`、`cancelled`）。批量领取后从 offset 0 继续查询，避免队列缩短导致跳项。
 
 ## 4. 局域网管理与派单 API（供 Mac CLI / 本地 Agent 调用）
 
 - **监听端口**：`LAN_API_PORT`（默认 `8766`，映射到 NAS 宿主机局域网端口）。
-- **鉴权**：除 `/healthz` 外，所有 `/api/*` 请求必须携带 `Authorization: Bearer <BRIDGE_DISPATCH_TOKEN>`（恒定时间校验）。
+- **鉴权与 CORS**：
+  - 除 `/healthz`、`/readyz` 与 `OPTIONS` 预检外，所有 `/api/*` 请求必须携带 `Authorization: Bearer <BRIDGE_DISPATCH_TOKEN>`（恒定时间校验）。
+  - LAN `/api/*` 采用严格 `Origin` 白名单（默认允许 `t3code://app`、`http(s)://localhost[:port]`、`http(s)://127.0.0.1[:port]`，以及 `BRIDGE_CORS_ORIGINS` 显式配置项；严禁 `*`）。当打包态桌面端剥离出站 `Origin` 头时，LAN `/api/*` 返回精确字面量 `Access-Control-Allow-Origin: t3code://app`（`OPTIONS` 返回 `204` 且不带 `Content-Length`，`GET`/`POST` 仍强制 Bearer 鉴权）。显式非白名单、`null` 或重复 `Origin` 在 `OPTIONS` 及 `POST /api/tasks/<task_id>/(reply|cancel)` 上返回 `403`，且不回显任何 CORS 头。`/mcp`、`/healthz`、`/readyz` 始终零 CORS 头。
 - **端点清单**：
   - `GET /healthz`：无需鉴权，返回 `{"ok": true}`。
   - `GET /readyz`：无需鉴权（只返回脱敏健康指标），检查 DB、worker、配置有效，返回 `200` 或 `503`。
   - `POST /api/tasks`：创建并派发任务。
     - 请求体：`{ "source": "t3", "title": "...", "instructions": "...", "context": {...}, "reply_hint": "...", "idempotency_key": "..." }`
-    - 行为：幂等校验 → 落库 → 若存在活跃订阅则写入 `outbox` 立即异步投递 → 返回 `task_id`、`status`、`delivery_scheduled`（`true`/`false`）。
-  - `GET /api/tasks`：按 `t.rowid DESC` 最新优先分页列出任务元信息（支持 `?status=&limit=&offset=`，默认不回显大段正文）。
-  - `GET /api/tasks/<task_id>`：查询单个任务的完整状态、投递记录以及 Dot 回传的 `result`。
+    - 行为：幂等校验 → 落库 → 若存在活跃订阅则写入 `outbox` 立即异步投递 → 返回 `task_id`、`status`、`delivery_status`、`delivery_scheduled`（`true`/`false`）。
+  - `GET /api/tasks`：按 `t.rowid DESC` 最新优先分页列出任务元信息（支持 `?status=&limit=&offset=`，默认不回显大段正文，附带 `needs_input_at`、`parent_task_id`、`superseded_by_task_id`、`cancel_reason`、`result_summary`）。
+  - `GET /api/tasks/<task_id>`：查询单个任务的完整状态（含上述增量字段）、投递记录以及 Dot 回传的 `result`。
+  - `POST /api/tasks/<task_id>/reply`：对处于 `needs_input` 的任务原子回复并续派新任务。
+    - 请求体：`{ "idempotency_key": "<非空≤256B>", "reply": "<非空≤16384B>", "source": "t3" }`（`source` 可选，默认 `"t3"`，须在允许来源列表内；未知字段返回 `400`）。
+    - 行为：单一 `BEGIN IMMEDIATE` 事务内将原单置为 `superseded`（写 `completed_at`、`superseded_by_task_id`，清 `claim_token`/`lease_until`，取消原单待发 outbox），同时创建关联续单（`parent_task_id = old_task_id`，正文整合原始指令、上轮问题摘要/详情与用户答复并受 `MAX_INSTRUCTIONS_BYTES` 与链深度 ≤ 10 限制），写入 outbox 触发唤醒并返回 `201`；相同 `idempotency_key` 与载荷重放返回 `200`；非 `needs_input` 或键/载荷冲突或超深度返回 `409` `{"error": "conflict", "status": "<current_status>"}`；不存在返回 `404`；容量不足回滚并返回 `503`。
+  - `POST /api/tasks/<task_id>/cancel`：对处于 `needs_input` 的任务原子取消关闭。
+    - 请求体：`{ "idempotency_key": "<可选≤256B>", "reason": "<可选≤1024B>" }`（未知字段返回 `400`）。
+    - 行为：单一 `BEGIN IMMEDIATE` 事务内将原单置为 `cancelled`（写 `completed_at`、`cancel_reason`，清 `claim_token`/`lease_until`，取消原单待发 outbox）并返回 `200`；相同非空 `idempotency_key` 与 `reason` 重放返回 `200`；非 `needs_input` 或冲突返回 `409` `{"error": "conflict", "status": "<current_status>"}`；不存在返回 `404`。
   - `GET /api/status`：返回服务版本、活跃订阅数（不含 URL/密钥）、各状态任务统计、outbox 统计。

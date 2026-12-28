@@ -19,11 +19,12 @@
 | `OPENAI_TUNNEL_API_KEY` | 运行时受限 API Key（`sk-...`） | OpenAI Platform → API Keys 创建，**仅授予 `Tunnels Read + Use`，不要给 `Manage`** |
 | `BRIDGE_DISPATCH_TOKEN` | 局域网派单 API 的 Bearer 鉴权密钥 | 本地运行 `openssl rand -hex 32` 生成（64 位十六进制），NAS 与工作站 CLI 共用 |
 
-其余非敏感配置见 `.env.example`（`LAN_API_PORT`、`LAN_API_BIND_IP`、`TASK_LEASE_SECONDS`、`ALLOWED_CALLBACK_HOSTS`、`ALLOW_PRIVATE_CALLBACK_IPS`、`LOG_LEVEL`、`HTTP_PROXY`、`HTTPS_PROXY`、`TUNNEL_CLIENT_IMAGE`）。
+其余非敏感配置见 `.env.example`（`LAN_API_PORT`、`LAN_API_BIND_IP`、`TASK_LEASE_SECONDS`、`BRIDGE_CORS_ORIGINS`、`ALLOWED_CALLBACK_HOSTS`、`ALLOW_PRIVATE_CALLBACK_IPS`、`SUBSCRIPTION_MAX_TTL_SECONDS`、`MAX_TASKS_STORED`、`MAX_INSTRUCTIONS_BYTES`、`LOG_LEVEL`、`HTTP_PROXY`、`HTTPS_PROXY`、`TUNNEL_CLIENT_IMAGE`）。
 
 - `LAN_API_BIND_IP` 默认 `0.0.0.0`（监听宿主机全部 IPv4 接口）；生产环境建议绑定到可信局域网网卡 IP 并配合防火墙限制来源。
 - `TASK_LEASE_SECONDS` 默认 `900`（允许 `30–86400` 秒）。超时后其他 worker 可重新领取，租约到期本身不会触发新 Webhook 事件。
-- **从旧版（`6822bf2` 及之前）升级**：升级前先备份数据库；启动时自动幂等补齐 `tasks.lease_until` 和 `tasks.claim_token` 两列，旧版已读未完成任务可被重领，升级前请确认在途任务已收尾。
+- `BRIDGE_CORS_ORIGINS` 默认为空（已内置允许 `t3code://app` 及 `localhost`/`127.0.0.1`）；如需放行其他受信任局域网前端来源，可用逗号分隔填写精确 `scheme://host[:port]`（严禁 `*`）。
+- **从旧版升级**：升级前先备份数据库；启动时自动幂等补齐增量列（`lease_until`、`claim_token`、`needs_input_at`、`parent_task_id`、`superseded_by_task_id`、`cancel_reason`、`action_payload`、`followup_depth`），老记录保持向后兼容，升级前建议确认在途任务已收尾。
 
 ## 3. 手动快速部署（不依赖 Forgejo CI）
 
@@ -50,7 +51,7 @@ python3.12 -m unittest discover -s tests -v
 - **`push`（`dev`）与 `pull_request`（`dev` / `main`）**：执行脚本语法检查、`docker compose --env-file .env.example config --quiet`、构建一次性镜像、在隔离容器（`--network none`）内执行 Python 3.12 编译/导入校验与全套 `unittest` 行为单测，完成后清理临时镜像；**绝不访问生产 Secrets 或触碰线上容器**。
 - **`push`（`main`）与 `main` 分支手动 `workflow_dispatch`**：
   1. 同机构建不可变 `dot-bridge:<commit-sha>` 镜像并在容器内跑通全部 `unittest`；
-  2. 以 `umask 077` / `chmod 600` 写入临时 `.env`（透传 3 个 Secrets 及可选仓库 `vars`：`LAN_API_PORT`、`LAN_API_BIND_IP`、`TASK_LEASE_SECONDS`、`ALLOWED_CALLBACK_HOSTS` 等），步骤结束在 `always()` 中删除 `.env`；
+  2. 以 `umask 077` / `chmod 600` 写入临时 `.env`（透传 3 个 Secrets 及可选仓库 `vars`：`LAN_API_PORT`、`LAN_API_BIND_IP`、`TASK_LEASE_SECONDS`、`BRIDGE_CORS_ORIGINS`、`ALLOWED_CALLBACK_HOSTS` 等），步骤结束在 `always()` 中删除 `.env`；
   3. 拉取 `tunnel-client` 并执行 `docker compose up -d --no-build --remove-orphans`，轮询 `/healthz` + `/readyz` 与 `tunnel-client` 稳定运行；
   4. 成功则打 `dot-bridge:latest` 标签，并仅保留 `latest`、运行中镜像及最近 **3 个** SHA 镜像标签；失败则输出脱敏诊断日志并自动回滚到上一个健康镜像。
 - **GitHub 镜像仓**：仅作为公开代码镜像，**不配置生产自动部署 workflow**。
@@ -85,7 +86,12 @@ python3.12 -m unittest discover -s tests -v
      --instructions "请读取本任务并通过 report_task_result 回复：ok"
    python3 cli/dot_bridge.py wait <returned_task_id>
    ```
-   看到 `wait` 返回 `"status": "completed"` 即确认整条双向事件唤醒与回传闭环可用。
+   看到 `wait` 返回 `"status": "completed"` 即确认整条双向事件唤醒与回传闭环可用。若任务返回 `needs_input`，可通过工作站 CLI 直接回复续派或取消关闭：
+   ```bash
+   python3 cli/dot_bridge.py reply <task_id> --reply "确认继续执行方案 B"
+   # 或取消关闭：
+   python3 cli/dot_bridge.py cancel <task_id> --reason "需求已取消"
+   ```
 
 ## 6. 备份与恢复（D1 数据面）
 
@@ -113,8 +119,8 @@ python3.12 -m unittest discover -s tests -v
 1. **云端 ChatGPT / Dot 侧**：
    - 在 ChatGPT 网页端设置 → Connectors / Apps 中删除或解绑 `dot-bridge` MCP Connector，停止继续向 `/mcp` 发起订阅与续约；
    - 如不再使用，可同步吊销 OpenAI Platform 中为该桥接单独创建的 Webhook / Tunnel 凭据。
-2. **公网隧道 / 反向代理侧**：
-   - 在 Cloudflare Tunnel（或反向代理）配置中删除指向 `bridge-mcp` `/mcp` 端口的公网路由与 DNS 记录，确保公网不再可达。
+2. **公网隧道 / 反向代理侧（如曾额外配置）**：
+   - 默认拓扑通过 `tunnel-client` 纯出站连接 OpenAI Secure MCP Tunnel、不向宿主机暴露 `/mcp`；如你另行配置过 Cloudflare Tunnel 或反向代理路由，删除对应公网路由与 DNS 记录，确保公网不再可达。
 3. **NAS / Linux 宿主机侧**：
    - 停止并移除容器与数据卷（`-v` 会同步删除内含 `whsec_` 的 `dot-bridge-data` SQLite 卷）：
      ```bash
